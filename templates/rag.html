@@ -266,9 +266,10 @@
   </style>
 </head>
 <body>
-  {% include 'sidebar.html' %}
+  <div class="app-layout">
+    {% include 'sidebar.html' %}
 
-  <main class="main-content">
+    <main class="app-main-content">
     <div class="rag-wrapper">
 
       <!-- CABEÇALHO -->
@@ -356,6 +357,7 @@
 
     </div><!-- /rag-wrapper -->
   </main>
+  </div>
 
   {% include 'sidebar.html' %}
 
