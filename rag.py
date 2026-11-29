@@ -162,20 +162,43 @@ def busca_simples(pergunta: str, db) -> dict:
 
 # ─── RAG EMBEDDINGS ───────────────────────────────────────────────────────────
 
+def _gerar_embedding_local(texto: str, dim: int = 256) -> list[float]:
+    """Gera vetor semântico local (word + trigram hashing) normalizado como fallback."""
+    import hashlib
+    vec = [0.0] * dim
+    clean = re.sub(r'[^\w\s]', ' ', texto.lower())
+    palavras = clean.split()
+    tokens = list(palavras)
+    for p in palavras:
+        if len(p) >= 3:
+            for i in range(len(p) - 2):
+                tokens.append(p[i:i+3])
+    for tok in tokens:
+        h = int(hashlib.md5(tok.encode('utf-8')).hexdigest(), 16)
+        idx = h % dim
+        sign = 1.0 if (h // dim) % 2 == 0 else -1.0
+        vec[idx] += sign
+    norm = math.sqrt(sum(x * x for x in vec))
+    if norm > 0:
+        vec = [round(x / norm, 6) for x in vec]
+    return vec
+
+
 def _gerar_embedding(texto: str) -> list[float] | None:
-    """Gera embedding via API Gemini text-embedding-004."""
-    if not GEMINI_API_KEY or not texto.strip():
+    """Gera embedding via API Gemini text-embedding-004, com fallback local."""
+    if not texto.strip():
         return None
-    try:
-        client = _gemini_client()
-        resp = client.models.embed_content(
-            model="text-embedding-004",
-            contents=texto[:2000],
-        )
-        return resp.embeddings[0].values
-    except Exception as e:
-        print(f"[RAG] Erro ao gerar embedding: {e}")
-        return None
+    if GEMINI_API_KEY:
+        try:
+            client = _gemini_client()
+            resp = client.models.embed_content(
+                model="text-embedding-004",
+                contents=texto[:2000],
+            )
+            return resp.embeddings[0].values
+        except Exception as e:
+            print(f"[RAG] Erro ao gerar embedding Gemini (usando fallback local): {e}")
+    return _gerar_embedding_local(texto)
 
 
 def atualizar_embeddings_pendentes(db, limite: int = 50) -> int:
