@@ -1,0 +1,306 @@
+"""
+rag.py — Módulo de Busca com RAG (Retrieval-Augmented Generation)
+
+Implementa dois modos:
+  1. RAG Simples    — busca por palavras-chave (SQL ILIKE) + resposta via Gemini
+  2. RAG Embeddings — busca semântica por similaridade de cosseno + Gemini
+"""
+
+from __future__ import annotations
+import os
+import json
+import math
+import re
+from dotenv import load_dotenv
+
+load_dotenv(override=True)
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+
+
+# ─── HELPERS ──────────────────────────────────────────────────────────────────
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    """Similaridade de cosseno entre dois vetores."""
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _gemini_client():
+    from google import genai
+    return genai.Client(api_key=GEMINI_API_KEY)
+
+
+def _gerar_resposta_llm(contexto: str, pergunta: str, modo: str) -> str:
+    """Envia contexto + pergunta para o Gemini e retorna resposta elaborada."""
+    if not GEMINI_API_KEY:
+        return "⚠️ GEMINI_API_KEY não configurada. Configure no arquivo .env para habilitar respostas da IA."
+
+    prompt = f"""Você é um assistente financeiro especializado em agronegócio.
+O usuário fez a seguinte pergunta sobre as notas fiscais registradas no sistema:
+
+PERGUNTA: {pergunta}
+
+MODO DE BUSCA UTILIZADO: {modo}
+
+DADOS ENCONTRADOS NO BANCO DE DADOS:
+{contexto}
+
+Com base APENAS nos dados acima, responda a pergunta de forma clara, objetiva e bem estruturada.
+Se os dados não forem suficientes para responder completamente, diga isso claramente.
+Use formatação com listas e valores monetários em R$ quando apropriado.
+Responda em português brasileiro."""
+
+    try:
+        client = _gemini_client()
+        modelos = [
+            "gemini-flash-lite-latest",
+            "gemini-flash-latest",
+            "gemini-3.7-flash",
+        ]
+        for modelo in modelos:
+            try:
+                resp = client.models.generate_content(model=modelo, contents=prompt)
+                if resp and resp.text:
+                    return resp.text.strip()
+            except Exception:
+                continue
+        return "❌ Não foi possível conectar ao Gemini. Verifique a chave de API."
+    except Exception as e:
+        return f"❌ Erro ao chamar Gemini: {e}"
+
+
+def _formatar_contexto_notas(notas: list[dict], limite: int = 15) -> str:
+    """Formata lista de notas como texto para o LLM."""
+    if not notas:
+        return "Nenhuma nota encontrada."
+    linhas = []
+    for i, n in enumerate(notas[:limite], 1):
+        linhas.append(
+            f"{i}. NF {n.get('numero_nf', 'N/A')} | "
+            f"Fornecedor: {n.get('fornecedor', 'N/A')} | "
+            f"Data: {n.get('data_emissao', 'N/A')} | "
+            f"Valor: R$ {n.get('valor_total', 0):,.2f} | "
+            f"Descrição: {n.get('descricao_produtos', 'N/A')[:120]}"
+        )
+    if len(notas) > limite:
+        linhas.append(f"... e mais {len(notas) - limite} nota(s) encontrada(s).")
+    return "\n".join(linhas)
+
+
+# ─── RAG SIMPLES ──────────────────────────────────────────────────────────────
+
+def busca_simples(pergunta: str, db) -> dict:
+    """
+    RAG Simples: extrai palavras da pergunta e faz busca ILIKE no banco.
+    Retorna contexto, notas encontradas e resposta do LLM.
+    """
+    from sqlalchemy import text as sql_text
+
+    # Extrai tokens relevantes (ignora stopwords curtas)
+    stopwords = {"de", "da", "do", "das", "dos", "em", "no", "na", "nos", "nas",
+                 "o", "a", "os", "as", "um", "uma", "e", "é", "que", "para",
+                 "com", "por", "sobre", "quais", "qual", "quanto", "quantas",
+                 "quantos", "me", "mostre", "liste", "busque", "encontre", "há"}
+    tokens = [t.lower() for t in re.findall(r'\b\w{3,}\b', pergunta)
+              if t.lower() not in stopwords]
+
+    if not tokens:
+        tokens = re.findall(r'\w+', pergunta.lower())
+
+    # Monta query SQL com ILIKE para cada token
+    condicoes = " OR ".join(
+        [f"LOWER(cp.descricao_produtos) LIKE LOWER('%{t}%') OR LOWER(f.razao_social) LIKE LOWER('%{t}%')"
+         for t in tokens[:8]]
+    )
+
+    query = sql_text(f"""
+        SELECT
+            cp.numero_nf,
+            f.razao_social AS fornecedor,
+            cp.data_emissao,
+            cp.valor_total,
+            cp.descricao_produtos,
+            td.categoria
+        FROM contas_a_pagar cp
+        JOIN fornecedores f ON f.id = cp.fornecedor_id
+        LEFT JOIN classificacoes_conta_pagar ccp ON ccp.conta_pagar_id = cp.id
+        LEFT JOIN tipos_despesa td ON td.id = ccp.tipo_despesa_id
+        WHERE cp.ativo = TRUE AND ({condicoes if condicoes else '1=1'})
+        ORDER BY cp.data_emissao DESC
+        LIMIT 30
+    """)
+
+    rows = db.execute(query).fetchall()
+    notas = [
+        {
+            "numero_nf": r[0],
+            "fornecedor": r[1],
+            "data_emissao": str(r[2]),
+            "valor_total": float(r[3]) if r[3] else 0.0,
+            "descricao_produtos": r[4] or "",
+            "categoria": r[5] or "",
+        }
+        for r in rows
+    ]
+
+    contexto = _formatar_contexto_notas(notas)
+    resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Simples (busca por palavras-chave)")
+
+    return {
+        "modo": "simples",
+        "tokens_buscados": tokens[:8],
+        "total_encontrado": len(notas),
+        "notas": notas[:10],
+        "resposta": resposta,
+    }
+
+
+# ─── RAG EMBEDDINGS ───────────────────────────────────────────────────────────
+
+def _gerar_embedding(texto: str) -> list[float] | None:
+    """Gera embedding via API Gemini text-embedding-004."""
+    if not GEMINI_API_KEY or not texto.strip():
+        return None
+    try:
+        client = _gemini_client()
+        resp = client.models.embed_content(
+            model="text-embedding-004",
+            contents=texto[:2000],
+        )
+        return resp.embeddings[0].values
+    except Exception as e:
+        print(f"[RAG] Erro ao gerar embedding: {e}")
+        return None
+
+
+def atualizar_embeddings_pendentes(db, limite: int = 50) -> int:
+    """
+    Gera e salva embeddings para notas que ainda não possuem.
+    Chame periodicamente ou após seed.
+    """
+    from sqlalchemy import text as sql_text
+
+    # Checar se coluna embedding existe; criar se não existir
+    try:
+        db.execute(sql_text("SELECT embedding FROM contas_a_pagar LIMIT 1"))
+    except Exception:
+        try:
+            db.execute(sql_text("ALTER TABLE contas_a_pagar ADD COLUMN embedding TEXT"))
+            db.commit()
+        except Exception as e:
+            print(f"[RAG] Erro ao criar coluna embedding: {e}")
+            return 0
+
+    rows = db.execute(sql_text(
+        "SELECT id, descricao_produtos FROM contas_a_pagar "
+        "WHERE (embedding IS NULL OR embedding = '') AND ativo = TRUE "
+        f"LIMIT {limite}"
+    )).fetchall()
+
+    atualizadas = 0
+    for row_id, desc in rows:
+        if not desc:
+            continue
+        emb = _gerar_embedding(desc)
+        if emb:
+            db.execute(sql_text(
+                "UPDATE contas_a_pagar SET embedding = :emb WHERE id = :id"
+            ), {"emb": json.dumps(emb), "id": row_id})
+            atualizadas += 1
+
+    db.commit()
+    return atualizadas
+
+
+def busca_embeddings(pergunta: str, db, top_k: int = 10) -> dict:
+    """
+    RAG Semântico: gera embedding da pergunta, calcula similaridade de cosseno
+    com embeddings das notas e retorna as mais similares.
+    """
+    from sqlalchemy import text as sql_text
+
+    # Garantir que coluna existe
+    try:
+        db.execute(sql_text("SELECT embedding FROM contas_a_pagar LIMIT 1"))
+    except Exception:
+        try:
+            db.execute(sql_text("ALTER TABLE contas_a_pagar ADD COLUMN embedding TEXT"))
+            db.commit()
+        except Exception:
+            pass
+
+    # Embedding da pergunta
+    emb_pergunta = _gerar_embedding(pergunta)
+    if not emb_pergunta:
+        # Fallback para busca simples se embedding falhar
+        resultado = busca_simples(pergunta, db)
+        resultado["modo"] = "embeddings_fallback_simples"
+        resultado["aviso"] = "Embedding indisponível — usando busca por palavras-chave como fallback."
+        return resultado
+
+    # Buscar todas as notas que têm embedding
+    rows = db.execute(sql_text("""
+        SELECT
+            cp.id,
+            cp.numero_nf,
+            f.razao_social AS fornecedor,
+            cp.data_emissao,
+            cp.valor_total,
+            cp.descricao_produtos,
+            td.categoria,
+            cp.embedding
+        FROM contas_a_pagar cp
+        JOIN fornecedores f ON f.id = cp.fornecedor_id
+        LEFT JOIN classificacoes_conta_pagar ccp ON ccp.conta_pagar_id = cp.id
+        LEFT JOIN tipos_despesa td ON td.id = ccp.tipo_despesa_id
+        WHERE cp.ativo = TRUE AND cp.embedding IS NOT NULL AND cp.embedding != ''
+    """)).fetchall()
+
+    if not rows:
+        # Sem embeddings ainda — avisar e usar fallback
+        resultado = busca_simples(pergunta, db)
+        resultado["modo"] = "embeddings_sem_dados"
+        resultado["aviso"] = "Nenhum embedding gerado ainda. Acesse /api/rag/gerar-embeddings primeiro."
+        return resultado
+
+    # Calcular similaridade de cosseno
+    scored = []
+    for row in rows:
+        try:
+            emb_nota = json.loads(row[7])
+            sim = _cosine_similarity(emb_pergunta, emb_nota)
+            scored.append((sim, row))
+        except Exception:
+            continue
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    top = scored[:top_k]
+
+    notas = [
+        {
+            "numero_nf": r[1][1],
+            "fornecedor": r[1][2],
+            "data_emissao": str(r[1][3]),
+            "valor_total": float(r[1][4]) if r[1][4] else 0.0,
+            "descricao_produtos": r[1][5] or "",
+            "categoria": r[1][6] or "",
+            "similaridade": round(r[0], 4),
+        }
+        for r in top
+    ]
+
+    contexto = _formatar_contexto_notas(notas)
+    resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Semântico (embeddings + similaridade de cosseno)")
+
+    return {
+        "modo": "embeddings",
+        "total_com_embedding": len(rows),
+        "total_retornado": len(notas),
+        "notas": notas,
+        "resposta": resposta,
+    }

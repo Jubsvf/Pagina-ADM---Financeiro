@@ -2001,6 +2001,111 @@ def reativar_conta_receber(id):
         db.close()
 
 
+# ─── RAG — Consulta com Agente Inteligente ────────────────────────────────────
+
+@app.route("/rag")
+@login_required
+def rag_page():
+    """Tela de consulta RAG (Retrieval-Augmented Generation)."""
+    return render_template("rag.html")
+
+
+@app.route("/api/rag/simples", methods=["POST"])
+def api_rag_simples():
+    """
+    Busca RAG Simples — palavras-chave + resposta LLM.
+    ---
+    tags:
+      - RAG
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          properties:
+            pergunta:
+              type: string
+              example: "Quais notas de insumos agrícolas foram emitidas em 2025?"
+    responses:
+      200:
+        description: Resultado da busca com resposta do LLM
+    """
+    data = request.get_json(force=True) or {}
+    pergunta = (data.get("pergunta") or "").strip()
+    if not pergunta:
+        return jsonify({"erro": "Campo 'pergunta' é obrigatório."}), 400
+
+    from rag import busca_simples
+    db = SessionLocal()
+    try:
+        resultado = busca_simples(pergunta, db)
+        return jsonify(resultado)
+    except Exception as e:
+        return jsonify({"erro": str(e)}), 500
+    finally:
+        db.close()
+
+
+@app.route("/api/rag/embeddings", methods=["POST"])
+def api_rag_embeddings():
+    """
+    Busca RAG Semântico — embeddings + similaridade de cosseno + resposta LLM.
+    ---
+    tags:
+      - RAG
+    parameters:
+      - in: body
+        name: body
+        required: true
+        schema:
+          type: object
+          properties:
+            pergunta:
+              type: string
+              example: "Notas relacionadas a combustível e lubrificantes"
+    responses:
+      200:
+        description: Resultado da busca semântica com resposta do LLM
+    """
+    data = request.get_json(force=True) or {}
+    pergunta = (data.get("pergunta") or "").strip()
+    if not pergunta:
+        return jsonify({"erro": "Campo 'pergunta' é obrigatório."}), 400
+
+    from rag import busca_embeddings
+    db = SessionLocal()
+    try:
+        resultado = busca_embeddings(pergunta, db)
+        return jsonify(resultado)
+    except Exception as e:
+        return jsonify({"erro": str(e)}), 500
+    finally:
+        db.close()
+
+
+@app.route("/api/rag/gerar-embeddings", methods=["POST"])
+def api_gerar_embeddings():
+    """
+    Gera embeddings para notas que ainda não possuem (batch de 50 por vez).
+    ---
+    tags:
+      - RAG
+    responses:
+      200:
+        description: Quantidade de embeddings gerados
+    """
+    from rag import atualizar_embeddings_pendentes
+    db = SessionLocal()
+    try:
+        qtd = atualizar_embeddings_pendentes(db, limite=50)
+        return jsonify({"mensagem": f"{qtd} embeddings gerados com sucesso."})
+    except Exception as e:
+        return jsonify({"erro": str(e)}), 500
+    finally:
+        db.close()
+
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5000))
     print(f"Iniciando servidor Flask na porta {port}...")

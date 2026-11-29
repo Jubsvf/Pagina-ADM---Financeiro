@@ -17,6 +17,8 @@ def run_migrations():
         ("contas_a_receber", "tipo", "VARCHAR(20) DEFAULT 'ARECEBER'"),
         ("parcelas_pagar", "identificacao", "VARCHAR(100)"),
         ("parcelas_receber", "identificacao", "VARCHAR(100)"),
+        # RAG: coluna de embedding (vetor JSON)
+        ("contas_a_pagar", "embedding", "TEXT"),
     ]
 
     is_sqlite = engine.url.drivername.startswith("sqlite")

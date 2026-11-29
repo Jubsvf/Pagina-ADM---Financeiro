@@ -1,0 +1,499 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Consulta RAG — AgroFinanceiro</title>
+  <link rel="stylesheet" href="/static/css/style.css" />
+  <style>
+    /* ── Layout principal ───────────────────────────────────────── */
+    .rag-wrapper {
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 2rem 1.5rem;
+    }
+    .rag-header {
+      margin-bottom: 2rem;
+    }
+    .rag-header h1 {
+      font-size: 1.6rem;
+      font-weight: 700;
+      color: var(--color-text, #1a1a2e);
+      margin-bottom: 0.4rem;
+    }
+    .rag-header p {
+      color: var(--color-muted, #666);
+      font-size: 0.9rem;
+    }
+
+    /* ── Badges de modo ─────────────────────────────────────────── */
+    .mode-tabs {
+      display: flex;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+      flex-wrap: wrap;
+    }
+    .mode-tab {
+      padding: 0.55rem 1.2rem;
+      border-radius: 999px;
+      border: 2px solid #d1d5db;
+      background: #fff;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+      color: #374151;
+    }
+    .mode-tab:hover { border-color: #6366f1; color: #6366f1; }
+    .mode-tab.active-simple  { background: #3b82f6; color: #fff; border-color: #3b82f6; }
+    .mode-tab.active-semantic { background: #8b5cf6; color: #fff; border-color: #8b5cf6; }
+    .badge-simple  { background: #dbeafe; color: #1d4ed8; padding: 0.2rem 0.6rem; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
+    .badge-semantic{ background: #ede9fe; color: #6d28d9; padding: 0.2rem 0.6rem; border-radius: 999px; font-size: 0.75rem; font-weight: 700; }
+
+    /* ── Formulário de busca ────────────────────────────────────── */
+    .search-card {
+      background: #fff;
+      border-radius: 12px;
+      box-shadow: 0 2px 12px rgba(0,0,0,.08);
+      padding: 1.5rem;
+      margin-bottom: 1.5rem;
+    }
+    .search-row {
+      display: flex;
+      gap: 0.75rem;
+      align-items: flex-end;
+      flex-wrap: wrap;
+    }
+    .search-input-wrap { flex: 1; min-width: 200px; }
+    .search-input-wrap label {
+      display: block;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: #374151;
+      margin-bottom: 0.4rem;
+    }
+    #perguntaInput {
+      width: 100%;
+      padding: 0.7rem 1rem;
+      border: 2px solid #e5e7eb;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      transition: border-color 0.2s;
+      outline: none;
+      box-sizing: border-box;
+    }
+    #perguntaInput:focus { border-color: #6366f1; }
+    .btn-search {
+      padding: 0.7rem 1.5rem;
+      border: none;
+      border-radius: 8px;
+      font-weight: 700;
+      font-size: 0.9rem;
+      cursor: pointer;
+      transition: all 0.2s;
+      white-space: nowrap;
+    }
+    .btn-simple  { background: #3b82f6; color: #fff; }
+    .btn-simple:hover  { background: #2563eb; }
+    .btn-semantic{ background: #8b5cf6; color: #fff; }
+    .btn-semantic:hover { background: #7c3aed; }
+    .btn-embed  { background: #10b981; color: #fff; border: none; border-radius: 8px; padding: 0.5rem 1rem; font-size: 0.8rem; font-weight: 600; cursor: pointer; }
+    .btn-embed:hover { background: #059669; }
+
+    .examples-row {
+      margin-top: 0.75rem;
+      display: flex;
+      gap: 0.5rem;
+      flex-wrap: wrap;
+    }
+    .example-pill {
+      background: #f3f4f6;
+      border: 1px solid #e5e7eb;
+      border-radius: 999px;
+      padding: 0.3rem 0.8rem;
+      font-size: 0.78rem;
+      cursor: pointer;
+      color: #374151;
+      transition: background 0.15s;
+    }
+    .example-pill:hover { background: #e0e7ff; color: #3730a3; }
+
+    /* ── Loading ────────────────────────────────────────────────── */
+    .loading-bar {
+      display: none;
+      text-align: center;
+      padding: 2rem;
+      color: #6366f1;
+      font-size: 0.9rem;
+    }
+    .spinner {
+      display: inline-block;
+      width: 28px; height: 28px;
+      border: 3px solid #e0e7ff;
+      border-top-color: #6366f1;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin-bottom: 0.5rem;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* ── Resultado ──────────────────────────────────────────────── */
+    #resultado { display: none; }
+    .result-card {
+      background: #fff;
+      border-radius: 12px;
+      box-shadow: 0 2px 12px rgba(0,0,0,.08);
+      overflow: hidden;
+      margin-bottom: 1.5rem;
+    }
+    .result-header {
+      padding: 1rem 1.5rem;
+      border-bottom: 1px solid #f3f4f6;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    .result-header h2 { font-size: 1rem; font-weight: 700; margin: 0; }
+    .result-meta { font-size: 0.8rem; color: #6b7280; }
+
+    /* ── Resposta LLM ───────────────────────────────────────────── */
+    .llm-answer {
+      padding: 1.25rem 1.5rem;
+      background: linear-gradient(135deg, #f8faff 0%, #f3f0ff 100%);
+      border-left: 4px solid #6366f1;
+      font-size: 0.92rem;
+      line-height: 1.7;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .llm-label {
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #6366f1;
+      padding: 0.6rem 1.5rem 0;
+    }
+
+    /* ── Tabela de notas ────────────────────────────────────────── */
+    .notas-section { padding: 1rem 1.5rem 1.5rem; }
+    .notas-section h3 { font-size: 0.85rem; font-weight: 700; color: #374151; margin-bottom: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .notas-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    .notas-table th {
+      background: #f9fafb;
+      padding: 0.5rem 0.75rem;
+      text-align: left;
+      font-weight: 600;
+      color: #6b7280;
+      border-bottom: 1px solid #e5e7eb;
+      white-space: nowrap;
+    }
+    .notas-table td {
+      padding: 0.6rem 0.75rem;
+      border-bottom: 1px solid #f3f4f6;
+      color: #374151;
+      vertical-align: top;
+    }
+    .notas-table tr:last-child td { border-bottom: none; }
+    .notas-table tr:hover td { background: #f9fafb; }
+    .sim-badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      background: #ede9fe;
+      color: #6d28d9;
+    }
+    .cat-badge {
+      display: inline-block;
+      padding: 0.15rem 0.5rem;
+      border-radius: 4px;
+      font-size: 0.7rem;
+      font-weight: 600;
+      background: #dcfce7;
+      color: #15803d;
+      white-space: nowrap;
+    }
+
+    /* ── Aviso/warning ──────────────────────────────────────────── */
+    .alert-info {
+      background: #fffbeb;
+      border: 1px solid #fcd34d;
+      border-radius: 8px;
+      padding: 0.75rem 1rem;
+      font-size: 0.85rem;
+      color: #92400e;
+      margin: 1rem 1.5rem;
+    }
+
+    /* ── Painel de dicas ────────────────────────────────────────── */
+    .info-panel {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+    }
+    @media (max-width: 600px) { .info-panel { grid-template-columns: 1fr; } }
+    .info-box {
+      background: #fff;
+      border-radius: 12px;
+      padding: 1.25rem;
+      box-shadow: 0 2px 8px rgba(0,0,0,.06);
+      border-top: 4px solid;
+    }
+    .info-box.blue  { border-top-color: #3b82f6; }
+    .info-box.purple{ border-top-color: #8b5cf6; }
+    .info-box h3 { font-size: 0.85rem; font-weight: 700; margin-bottom: 0.5rem; }
+    .info-box ul { margin: 0; padding-left: 1.2rem; font-size: 0.8rem; color: #4b5563; line-height: 1.6; }
+
+    /* ── Embed section ──────────────────────────────────────────── */
+    .embed-section {
+      background: #f0fdf4;
+      border: 1px solid #bbf7d0;
+      border-radius: 10px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1.5rem;
+      display: flex;
+      align-items: center;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .embed-section p { margin: 0; font-size: 0.85rem; color: #166534; flex: 1; }
+    #embedStatus { font-size: 0.82rem; color: #6b7280; margin-top: 0.3rem; }
+  </style>
+</head>
+<body>
+  {% include 'sidebar.html' %}
+
+  <main class="main-content">
+    <div class="rag-wrapper">
+
+      <!-- CABEÇALHO -->
+      <div class="rag-header">
+        <h1>🤖 Consulta com RAG — Agente Inteligente</h1>
+        <p>Faça perguntas em linguagem natural sobre as notas fiscais do banco de dados. A IA busca os dados relevantes e gera uma resposta elaborada.</p>
+      </div>
+
+      <!-- PAINEL DE INFO -->
+      <div class="info-panel">
+        <div class="info-box blue">
+          <h3><span class="badge-simple">SIMPLES</span> RAG por Palavras-chave</h3>
+          <ul>
+            <li>Extrai termos da pergunta</li>
+            <li>Busca com SQL ILIKE no banco</li>
+            <li>Rápido e sem custo de API</li>
+            <li>Bom para buscas diretas</li>
+          </ul>
+        </div>
+        <div class="info-box purple">
+          <h3><span class="badge-semantic">SEMÂNTICO</span> RAG com Embeddings</h3>
+          <ul>
+            <li>Gera vetor semântico da pergunta</li>
+            <li>Similaridade de cosseno com notas</li>
+            <li>Encontra contexto, não só palavras</li>
+            <li>Usa <code>text-embedding-004</code> (Gemini)</li>
+          </ul>
+        </div>
+      </div>
+
+      <!-- BOTÃO GERAR EMBEDDINGS -->
+      <div class="embed-section">
+        <p>⚡ <strong>Pré-requisito para busca semântica:</strong> gere os embeddings das notas no banco (necessário apenas uma vez ou após adicionar novas notas).</p>
+        <div>
+          <button class="btn-embed" onclick="gerarEmbeddings()">Gerar Embeddings (batch 50)</button>
+          <div id="embedStatus"></div>
+        </div>
+      </div>
+
+      <!-- FORMULÁRIO DE BUSCA -->
+      <div class="search-card">
+        <div class="mode-tabs">
+          <button class="mode-tab active-simple" id="tabSimple" onclick="setMode('simples')">🔍 Busca Simples</button>
+          <button class="mode-tab" id="tabSemantic" onclick="setMode('embeddings')">🧠 Busca Semântica</button>
+        </div>
+
+        <div class="search-row">
+          <div class="search-input-wrap">
+            <label for="perguntaInput">Sua pergunta</label>
+            <input id="perguntaInput" type="text" placeholder="Ex: Quais notas de insumos agrícolas foram emitidas em 2025?" autocomplete="off" />
+          </div>
+          <button class="btn-search btn-simple" id="btnBuscar" onclick="buscar()">Buscar</button>
+        </div>
+
+        <div class="examples-row">
+          <span style="font-size:0.78rem;color:#9ca3af;align-self:center;">Exemplos:</span>
+          <span class="example-pill" onclick="setExample(this)">Notas de diesel e lubrificantes</span>
+          <span class="example-pill" onclick="setExample(this)">Sementes de soja compradas em 2024</span>
+          <span class="example-pill" onclick="setExample(this)">Maior valor de nota fiscal registrado</span>
+          <span class="example-pill" onclick="setExample(this)">Notas de frete e transporte</span>
+          <span class="example-pill" onclick="setExample(this)">Seguros agrícolas</span>
+          <span class="example-pill" onclick="setExample(this)">Total gasto com fertilizantes</span>
+        </div>
+      </div>
+
+      <!-- LOADING -->
+      <div class="loading-bar" id="loadingBar">
+        <div class="spinner"></div><br>
+        <span id="loadingMsg">Buscando no banco e consultando o Gemini...</span>
+      </div>
+
+      <!-- RESULTADO -->
+      <div id="resultado">
+        <div class="result-card">
+          <div class="result-header">
+            <h2>📊 Resultado da Busca</h2>
+            <div class="result-meta" id="resultMeta"></div>
+          </div>
+          <div id="alertAviso"></div>
+          <div class="llm-label">💬 Resposta do Agente (Gemini)</div>
+          <div class="llm-answer" id="llmAnswer"></div>
+          <div class="notas-section" id="notasSection"></div>
+        </div>
+      </div>
+
+    </div><!-- /rag-wrapper -->
+  </main>
+
+  {% include 'sidebar.html' %}
+
+  <script>
+    let modoAtual = 'simples';
+
+    function setMode(modo) {
+      modoAtual = modo;
+      document.getElementById('tabSimple').className   = 'mode-tab' + (modo === 'simples'    ? ' active-simple'  : '');
+      document.getElementById('tabSemantic').className = 'mode-tab' + (modo === 'embeddings' ? ' active-semantic' : '');
+      const btn = document.getElementById('btnBuscar');
+      if (modo === 'simples') {
+        btn.className = 'btn-search btn-simple';
+        btn.textContent = 'Buscar';
+      } else {
+        btn.className = 'btn-search btn-semantic';
+        btn.textContent = 'Busca Semântica';
+      }
+    }
+
+    function setExample(el) {
+      document.getElementById('perguntaInput').value = el.textContent.trim();
+    }
+
+    document.getElementById('perguntaInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter') buscar();
+    });
+
+    async function buscar() {
+      const pergunta = document.getElementById('perguntaInput').value.trim();
+      if (!pergunta) { alert('Digite uma pergunta!'); return; }
+
+      document.getElementById('resultado').style.display = 'none';
+      document.getElementById('loadingBar').style.display = 'block';
+      document.getElementById('loadingMsg').textContent =
+        modoAtual === 'embeddings'
+          ? 'Gerando embedding e calculando similaridade...'
+          : 'Buscando no banco e consultando o Gemini...';
+
+      try {
+        const url = modoAtual === 'embeddings' ? '/api/rag/embeddings' : '/api/rag/simples';
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pergunta })
+        });
+        const data = await res.json();
+        document.getElementById('loadingBar').style.display = 'none';
+        renderResultado(data, pergunta);
+      } catch (err) {
+        document.getElementById('loadingBar').style.display = 'none';
+        alert('Erro ao conectar: ' + err.message);
+      }
+    }
+
+    function renderResultado(data, pergunta) {
+      const el = document.getElementById('resultado');
+      el.style.display = 'block';
+
+      // Meta
+      const modeLabel = data.modo === 'embeddings' ? '🧠 Semântico (Embeddings)' :
+                        data.modo === 'simples'     ? '🔍 Simples (Palavras-chave)' :
+                        '⚡ ' + data.modo;
+      const count = data.total_encontrado ?? data.total_retornado ?? (data.notas || []).length;
+      document.getElementById('resultMeta').innerHTML =
+        `<span class="${data.modo === 'embeddings' ? 'badge-semantic' : 'badge-simple'}">${modeLabel}</span> &nbsp; ${count} nota(s) encontrada(s)`;
+
+      // Aviso
+      const alertEl = document.getElementById('alertAviso');
+      alertEl.innerHTML = data.aviso ? `<div class="alert-info">⚠️ ${data.aviso}</div>` : '';
+
+      // Resposta LLM
+      document.getElementById('llmAnswer').textContent = data.resposta || '(sem resposta)';
+
+      // Tabela de notas
+      const notas = data.notas || [];
+      const temSim = notas.length && notas[0].similaridade !== undefined;
+      let html = '';
+      if (notas.length) {
+        html = `<h3>📄 Notas recuperadas do banco</h3>
+        <div style="overflow-x:auto">
+        <table class="notas-table">
+          <thead>
+            <tr>
+              <th>NF</th>
+              <th>Fornecedor</th>
+              <th>Data</th>
+              <th>Valor</th>
+              <th>Categoria</th>
+              ${temSim ? '<th>Similaridade</th>' : ''}
+              <th>Descrição</th>
+            </tr>
+          </thead>
+          <tbody>`;
+        notas.forEach(n => {
+          const val = n.valor_total ? 'R$ ' + n.valor_total.toLocaleString('pt-BR', {minimumFractionDigits:2}) : '—';
+          const sim = n.similaridade !== undefined ? `<span class="sim-badge">${(n.similaridade*100).toFixed(1)}%</span>` : '';
+          const cat = n.categoria ? `<span class="cat-badge">${n.categoria}</span>` : '—';
+          const desc = (n.descricao_produtos || '').substring(0, 100) + (n.descricao_produtos && n.descricao_produtos.length > 100 ? '…' : '');
+          html += `<tr>
+            <td><strong>${n.numero_nf || '—'}</strong></td>
+            <td>${n.fornecedor || '—'}</td>
+            <td>${n.data_emissao || '—'}</td>
+            <td style="white-space:nowrap">${val}</td>
+            <td>${cat}</td>
+            ${temSim ? `<td>${sim}</td>` : ''}
+            <td style="max-width:260px;font-size:0.78rem">${desc}</td>
+          </tr>`;
+        });
+        html += '</tbody></table></div>';
+        if (data.tokens_buscados) {
+          html += `<p style="font-size:0.76rem;color:#9ca3af;margin-top:0.5rem">Tokens buscados: <em>${data.tokens_buscados.join(', ')}</em></p>`;
+        }
+        if (data.total_com_embedding) {
+          html += `<p style="font-size:0.76rem;color:#9ca3af;margin-top:0.25rem">Total com embeddings no banco: <strong>${data.total_com_embedding}</strong></p>`;
+        }
+      } else {
+        html = '<p style="color:#9ca3af;font-size:0.85rem">Nenhuma nota encontrada para esta consulta.</p>';
+      }
+      document.getElementById('notasSection').innerHTML = html;
+    }
+
+    async function gerarEmbeddings() {
+      const statusEl = document.getElementById('embedStatus');
+      statusEl.textContent = '⏳ Gerando embeddings...';
+      try {
+        const res = await fetch('/api/rag/gerar-embeddings', { method: 'POST' });
+        const data = await res.json();
+        statusEl.textContent = data.mensagem || data.erro || 'Concluído.';
+      } catch (err) {
+        statusEl.textContent = 'Erro: ' + err.message;
+      }
+    }
+
+    // Marcar link ativo na sidebar
+    document.querySelectorAll('.sidebar-link').forEach(a => {
+      if (a.getAttribute('data-route') === '/rag') a.classList.add('active');
+    });
+  </script>
+</body>
+</html>
