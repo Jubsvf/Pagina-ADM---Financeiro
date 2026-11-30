@@ -7,3 +7,4 @@ psycopg2-binary==2.9.13
 google-genai==2.25.0
 pypdf==6.19.0
 gunicorn==23.0.0
+numpy==2.2.6
