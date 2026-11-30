@@ -23,9 +23,9 @@ if DATABASE_URL.startswith("postgres://"):
 
 def _make_engine(url):
     is_postgres = url.startswith("postgresql")
-    kwargs = {"echo": False, "pool_pre_ping": True}
+    kwargs = {"echo": False, "pool_pre_ping": True, "pool_recycle": 240}
     if is_postgres:
-        kwargs["connect_args"] = {"connect_timeout": 5}
+        kwargs["connect_args"] = {"connect_timeout": 15}
     return create_engine(url, **kwargs)
 
 try:

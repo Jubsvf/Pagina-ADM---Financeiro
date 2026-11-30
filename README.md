@@ -95,7 +95,7 @@ Dois modos de busca inteligente sobre as **200+ notas fiscais** no banco de dado
 - **Inteligência Artificial**: Google Gemini API (`google-genai`), `pypdf`, embeddings `text-embedding-004`
 - **RAG**: Busca por similaridade de cosseno com fallback local por hashing de trigramas
 - **Frontend**: HTML5 Semântico, CSS3 Moderno, JavaScript Vanilla
-- **Deploy**: Configurado para **Render** com banco **Neon PostgreSQL** (serverless)
+- **Deploy**: Configurado para **Railway** / **Render** com banco **Neon PostgreSQL** (serverless)
 
 ---
 
@@ -159,16 +159,16 @@ O sistema ficará disponível em: 👉 **http://127.0.0.1:5000**
 
 ---
 
-## ☁️ Deploy no Render
+## ☁️ Deploy (Railway / Render)
 
-O projeto está configurado para deploy no **Render** com banco de dados **Neon PostgreSQL** (serverless, gratuito):
+O projeto está configurado para deploy no **Railway** ou **Render** com banco de dados **Neon PostgreSQL** (serverless, gratuito):
 
 1. Crie um banco gratuito em [Neon.tech](https://neon.tech) e copie a connection string.
-2. Crie um serviço **Web Service** no [Render.com](https://render.com) apontando para este repositório.
-3. O comando de inicialização é: `gunicorn --chdir . server:app`
-4. Configure as variáveis de ambiente no painel do Render:
+2. Conecte este repositório no [Railway.app](https://railway.app) ou [Render.com](https://render.com).
+3. O comando de inicialização é: `gunicorn --bind 0.0.0.0:$PORT server:app` (no Render, `gunicorn --chdir . server:app`).
+4. Configure as variáveis de ambiente no painel:
    - `DATABASE_URL` — Connection string do Neon PostgreSQL
-   - `GEMINI_API_KEY` — Chave da API do Google Gemini (necessária para RAG semântico e extração de NF)
+   - `GEMINI_API_KEY` — Chave da API do Google Gemini (opcional; há fallback local)
    - `SECRET_KEY` — Chave secreta para sessões Flask
 
 ---
