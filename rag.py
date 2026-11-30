@@ -177,25 +177,118 @@ def _formatar_contexto_notas(notas: list[dict], limite: int = 15) -> str:
 
 # ─── RAG SIMPLES ──────────────────────────────────────────────────────────────
 
+def _detectar_intencao(pergunta: str) -> dict:
+    """
+    Detecta intenção quantitativa na pergunta.
+    Retorna dict com 'tipo' (None | 'menor' | 'maior' | 'total') e 'quantidade'.
+    """
+    p = pergunta.lower()
+    n = _extrair_numero_pergunta(pergunta)
+
+    if any(w in p for w in ['menor', 'menore', 'mais barato', 'mais barata', 'menor valor', 'barato', 'barata', 'mínimo', 'minimo']):
+        return {'tipo': 'menor', 'quantidade': n or 3}
+    if any(w in p for w in ['maior', 'maiore', 'mais caro', 'mais cara', 'maior valor', 'caro', 'cara', 'máximo', 'maximo']):
+        return {'tipo': 'maior', 'quantidade': n or 3}
+    if any(w in p for w in ['total', 'soma', 'somatorio', 'somatório', 'quanto gast', 'valor total', 'custo total', 'quanto foi']):
+        return {'tipo': 'total', 'quantidade': None}
+    return {'tipo': None, 'quantidade': n}
+
+
+def _busca_sql_ordenada(db, intencao: dict, filtro_tokens: list[str] | None = None) -> list[dict]:
+    """Busca SQL ordenada por valor para intenções quantitativas."""
+    from sqlalchemy import text as sql_text
+
+    ordem = "ASC" if intencao['tipo'] == 'menor' else "DESC"
+    limite = intencao['quantidade'] or 10
+
+    if filtro_tokens:
+        condicoes = " OR ".join(
+            [f"LOWER(cp.descricao_produtos) LIKE LOWER('%{t}%') OR LOWER(f.razao_social) LIKE LOWER('%{t}%')"
+             for t in filtro_tokens[:5]]
+        )
+        where_extra = f"AND ({condicoes})"
+    else:
+        where_extra = ""
+
+    query = sql_text(f"""
+        SELECT
+            cp.numero_nf,
+            f.razao_social AS fornecedor,
+            cp.data_emissao,
+            cp.valor_total,
+            cp.descricao_produtos,
+            td.categoria
+        FROM contas_a_pagar cp
+        JOIN fornecedores f ON f.id = cp.fornecedor_id
+        LEFT JOIN classificacoes_conta_pagar ccp ON ccp.conta_pagar_id = cp.id
+        LEFT JOIN tipos_despesa td ON td.id = ccp.tipo_despesa_id
+        WHERE cp.ativo = TRUE {where_extra}
+        ORDER BY cp.valor_total {ordem}
+        LIMIT {limite}
+    """)
+
+    rows = db.execute(query).fetchall()
+    return [
+        {
+            "numero_nf": r[0],
+            "fornecedor": r[1],
+            "data_emissao": str(r[2]),
+            "valor_total": float(r[3]) if r[3] else 0.0,
+            "descricao_produtos": r[4] or "",
+            "categoria": r[5] or "",
+        }
+        for r in rows
+    ]
+
+
 def busca_simples(pergunta: str, db) -> dict:
     """
     RAG Simples: extrai palavras da pergunta e faz busca ILIKE no banco.
-    Retorna contexto, notas encontradas e resposta do LLM.
+    Para intenções quantitativas (menor/maior/total), usa SQL ordenado.
     """
     from sqlalchemy import text as sql_text
 
-    # Extrai tokens relevantes (ignora stopwords curtas)
+    intencao = _detectar_intencao(pergunta)
+
+    # Extrai tokens de conteúdo (ignora stopwords e palavras quantitativas)
     stopwords = {"de", "da", "do", "das", "dos", "em", "no", "na", "nos", "nas",
                  "o", "a", "os", "as", "um", "uma", "e", "é", "que", "para",
                  "com", "por", "sobre", "quais", "qual", "quanto", "quantas",
-                 "quantos", "me", "mostre", "liste", "busque", "encontre", "há"}
+                 "quantos", "me", "mostre", "liste", "busque", "encontre", "há",
+                 "quero", "valor", "das", "menores", "maiores", "notas", "nota"}
     tokens = [t.lower() for t in re.findall(r'\b\w{3,}\b', pergunta)
               if t.lower() not in stopwords]
 
+    # Se a intenção for quantitativa, usar SQL ordenado
+    if intencao['tipo'] in ('menor', 'maior'):
+        notas = _busca_sql_ordenada(db, intencao, filtro_tokens=tokens or None)
+        contexto = _formatar_contexto_notas(notas)
+        resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Simples (busca por palavras-chave)", notas=notas)
+        return {
+            "modo": "simples",
+            "tokens_buscados": tokens[:8],
+            "total_encontrado": len(notas),
+            "notas": notas,
+            "resposta": resposta,
+        }
+
+    if intencao['tipo'] == 'total':
+        # Busca todas as notas relevantes e soma
+        notas = _busca_sql_ordenada(db, {'tipo': 'maior', 'quantidade': 50}, filtro_tokens=tokens or None)
+        contexto = _formatar_contexto_notas(notas)
+        resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Simples (busca por palavras-chave)", notas=notas)
+        return {
+            "modo": "simples",
+            "tokens_buscados": tokens[:8],
+            "total_encontrado": len(notas),
+            "notas": notas[:10],
+            "resposta": resposta,
+        }
+
+    # Busca padrão por palavras-chave
     if not tokens:
         tokens = re.findall(r'\w+', pergunta.lower())
 
-    # Monta query SQL com ILIKE para cada token
     condicoes = " OR ".join(
         [f"LOWER(cp.descricao_produtos) LIKE LOWER('%{t}%') OR LOWER(f.razao_social) LIKE LOWER('%{t}%')"
          for t in tokens[:8]]
@@ -325,10 +418,34 @@ def atualizar_embeddings_pendentes(db, limite: int = 50) -> int:
 
 def busca_embeddings(pergunta: str, db, top_k: int = 10) -> dict:
     """
-    RAG Semântico: gera embedding da pergunta, calcula similaridade de cosseno
-    com embeddings das notas e retorna as mais similares.
+    RAG Semântico: gera embedding da pergunta, calcula similaridade de cosseno.
+    Para intenções quantitativas (menor/maior/total), usa SQL ordenado.
     """
     from sqlalchemy import text as sql_text
+
+    intencao = _detectar_intencao(pergunta)
+
+    # Se for intenção quantitativa, SQL direto é mais correto do que vetor
+    if intencao['tipo'] in ('menor', 'maior', 'total'):
+        stopwords_q = {"de","da","do","quero","valor","das","menores","maiores","notas","nota",
+                       "mais","qual","quais","me","mostre","liste","é","o","a","os","as"}
+        tokens = [t.lower() for t in re.findall(r'\b\w{3,}\b', pergunta)
+                  if t.lower() not in stopwords_q]
+        busca_intencao = intencao if intencao['tipo'] != 'total' else {'tipo': 'maior', 'quantidade': 50}
+        notas = _busca_sql_ordenada(db, busca_intencao, filtro_tokens=tokens or None)
+        if intencao['tipo'] == 'total':
+            notas_exib = notas[:10]
+        else:
+            notas_exib = notas
+        contexto = _formatar_contexto_notas(notas)
+        resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Semântico (embeddings + similaridade de cosseno)", notas=notas)
+        return {
+            "modo": "embeddings",
+            "total_com_embedding": len(notas),
+            "total_retornado": len(notas_exib),
+            "notas": notas_exib,
+            "resposta": resposta,
+        }
 
     # Garantir que coluna existe
     try:
