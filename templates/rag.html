@@ -273,34 +273,10 @@
       <div class="app-container-wide">
 
       <!-- CABEÇALHO -->
-      <header class="main-header">
-        <div class="header-text">
-          <h1 class="main-title">Consulta com RAG</h1>
-          <p class="main-subtitle">Faça perguntas em linguagem natural sobre as notas fiscais do banco de dados</p>
-        </div>
+      <header class="header-section" style="text-align: left; margin-bottom: 16px;">
+        <h1 class="main-title">Consulta com RAG</h1>
+        <p class="subtitle">Faça perguntas em linguagem natural sobre as notas fiscais do banco de dados</p>
       </header>
-
-      <!-- PAINEL DE INFO -->
-      <div class="info-panel">
-        <div class="info-box blue">
-          <h3><span class="badge-simple">SIMPLES</span> RAG por Palavras-chave</h3>
-          <ul>
-            <li>Extrai termos da pergunta</li>
-            <li>Busca com SQL ILIKE no banco</li>
-            <li>Rápido e sem custo de API</li>
-            <li>Bom para buscas diretas</li>
-          </ul>
-        </div>
-        <div class="info-box purple">
-          <h3><span class="badge-semantic">SEMÂNTICO</span> RAG com Embeddings</h3>
-          <ul>
-            <li>Gera vetor semântico da pergunta</li>
-            <li>Similaridade de cosseno com notas</li>
-            <li>Encontra contexto, não só palavras</li>
-            <li>Usa <code>text-embedding-004</code> (Gemini)</li>
-          </ul>
-        </div>
-      </div>
 
       <!-- FORMULÁRIO DE BUSCA -->
       <div class="search-card">
