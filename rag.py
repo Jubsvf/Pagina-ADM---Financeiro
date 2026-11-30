@@ -35,25 +35,87 @@ def _gemini_client():
     return genai.Client(api_key=GEMINI_API_KEY)
 
 
+def _extrair_numero_pergunta(pergunta: str) -> int | None:
+    """Extrai número explícito da pergunta (ex: 'as 3 menores', 'top 5')."""
+    m = re.search(r'\b(\d+)\b', pergunta)
+    return int(m.group(1)) if m else None
+
+
 def _gerar_resposta_local(notas: list[dict], pergunta: str, modo: str) -> str:
-    """Gera resposta estruturada local caso a API do Gemini não esteja disponível."""
+    """Gera resposta estruturada local inteligente caso a API do Gemini não esteja disponível."""
     if not notas:
-        return f"Nenhuma nota fiscal encontrada para a consulta: \"{pergunta}\"."
-    total = sum(float(n.get("valor_total") or 0) for n in notas)
-    fornecedores = sorted({n.get("fornecedor") for n in notas if n.get("fornecedor")})
+        return f'Nenhuma nota fiscal encontrada para a consulta: "{pergunta}".'
+
+    p = pergunta.lower()
+    notas_resp = list(notas)
+    n_pedido = _extrair_numero_pergunta(pergunta)
+    linhas = []
+
+    # Detectar intenção: "menores", "mais baratas"
+    if any(w in p for w in ['menor', 'menore', 'mais barato', 'mais barata', 'mais barata', 'menor valor', 'barata']):
+        notas_resp = sorted(notas_resp, key=lambda x: float(x.get('valor_total') or 0))
+        qtd = n_pedido or 3
+        notas_resp = notas_resp[:qtd]
+        total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
+        linhas = [
+            f'As {qtd} menor(es) nota(s) fiscal(is) para "{pergunta}":',
+            f'• Total das {qtd} menores: R$ {total:,.2f}',
+            '',
+        ]
+        for i, n in enumerate(notas_resp, 1):
+            linhas.append(
+                f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
+                f'→ R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao","N/A")})'
+            )
+        return '\n'.join(linhas)
+
+    # Detectar intenção: "maiores", "mais caras", "maior valor"
+    if any(w in p for w in ['maior', 'maiore', 'mais caro', 'mais cara', 'maior valor', 'caro']):
+        notas_resp = sorted(notas_resp, key=lambda x: float(x.get('valor_total') or 0), reverse=True)
+        qtd = n_pedido or 3
+        notas_resp = notas_resp[:qtd]
+        total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
+        linhas = [
+            f'As {qtd} maior(es) nota(s) fiscal(is) para "{pergunta}":',
+            f'• Total das {qtd} maiores: R$ {total:,.2f}',
+            '',
+        ]
+        for i, n in enumerate(notas_resp, 1):
+            linhas.append(
+                f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
+                f'→ R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao","N/A")})'
+            )
+        return '\n'.join(linhas)
+
+    # Detectar intenção: "total", "soma", "quanto gastei"
+    if any(w in p for w in ['total', 'soma', 'somatorio', 'somatório', 'quanto gast', 'valor total', 'custo total']):
+        total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
+        fornecedores = sorted({n.get('fornecedor') for n in notas_resp if n.get('fornecedor')})
+        linhas = [
+            f'Total de gastos para "{pergunta}":',
+            f'• {len(notas_resp)} nota(s) encontrada(s)',
+            f'• Valor total: R$ {total:,.2f}',
+            f'• Fornecedores: {", ".join(fornecedores[:5])}' + ('...' if len(fornecedores) > 5 else '.'),
+        ]
+        return '\n'.join(linhas)
+
+    # Resposta padrão
+    total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
+    fornecedores = sorted({n.get('fornecedor') for n in notas_resp if n.get('fornecedor')})
+    qtd = n_pedido or 5
     linhas = [
-        f"Resumo da busca ({modo}) para \"{pergunta}\":",
-        f"• {len(notas)} nota(s) fiscal(is) encontrada(s), totalizando R$ {total:,.2f}.",
-        f"• Fornecedores envolvidos: {', '.join(fornecedores[:5])}" + ("..." if len(fornecedores) > 5 else "."),
-        "",
-        "Principais registros:"
+        f'Resumo da busca ({modo}) para "{pergunta}":',
+        f'• {len(notas_resp)} nota(s) fiscal(is) encontrada(s), totalizando R$ {total:,.2f}.',
+        f'• Fornecedores envolvidos: {", ".join(fornecedores[:5])}' + ('...' if len(fornecedores) > 5 else '.'),
+        '',
+        f'Principais registros (top {min(qtd, len(notas_resp))}):'
     ]
-    for i, n in enumerate(notas[:5], 1):
+    for i, n in enumerate(notas_resp[:qtd], 1):
         linhas.append(
-            f"{i}. NF {n.get('numero_nf', 'N/A')} — {n.get('fornecedor', 'N/A')} "
-            f"(R$ {float(n.get('valor_total') or 0):,.2f} em {n.get('data_emissao', 'N/A')})"
+            f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
+            f'(R$ {float(n.get("valor_total") or 0):,.2f} em {n.get("data_emissao","N/A")})'
         )
-    return "\n".join(linhas)
+    return '\n'.join(linhas)
 
 
 def _gerar_resposta_llm(contexto: str, pergunta: str, modo: str, notas: list[dict] | None = None) -> str:
