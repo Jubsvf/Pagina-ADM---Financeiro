@@ -41,65 +41,123 @@ def _extrair_numero_pergunta(pergunta: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _extrair_ano_mes(pergunta: str) -> tuple:
+    """Extrai ano e/ou mês da pergunta (ex: 'em 2025', 'janeiro de 2024')."""
+    meses = {
+        'janeiro': 1, 'fevereiro': 2, 'marco': 3, 'marco': 3, 'abril': 4,
+        'maio': 5, 'junho': 6, 'julho': 7, 'agosto': 8,
+        'setembro': 9, 'outubro': 10, 'novembro': 11, 'dezembro': 12
+    }
+    p = pergunta.lower()
+    ano_m = re.search(r'\b(202[0-9]|201[0-9])\b', p)
+    ano = int(ano_m.group(1)) if ano_m else None
+    mes = None
+    for nome, num in meses.items():
+        if nome in p:
+            mes = num
+            break
+    return ano, mes
+
+
 def _gerar_resposta_local(notas: list[dict], pergunta: str, modo: str) -> str:
-    """Gera resposta estruturada local inteligente caso a API do Gemini não esteja disponível."""
+    """Gera resposta estruturada local inteligente quando a API do Gemini nao esta disponivel."""
     if not notas:
         return f'Nenhuma nota fiscal encontrada para a consulta: "{pergunta}".'
 
     p = pergunta.lower()
     notas_resp = list(notas)
     n_pedido = _extrair_numero_pergunta(pergunta)
-    linhas = []
+    ano, mes = _extrair_ano_mes(pergunta)
 
-    # Detectar intenção: "menores", "mais baratas"
-    if any(w in p for w in ['menor', 'menore', 'mais barato', 'mais barata', 'mais barata', 'menor valor', 'barata']):
+    # Intencao: quantas notas / contagem
+    if any(w in p for w in ['quantas', 'quantos', 'quantidade', 'contar', 'conte']):
+        cats = {}
+        for n in notas_resp:
+            cat = n.get('categoria') or 'Sem categoria'
+            cats[cat] = cats.get(cat, 0) + 1
+        linhas = [
+            f'Contagem de notas para "{pergunta}":',
+            f'• Total: {len(notas_resp)} nota(s) encontrada(s)',
+            '• Por categoria:',
+        ]
+        for cat, cnt in sorted(cats.items(), key=lambda x: -x[1]):
+            linhas.append(f'   - {cat}: {cnt} nota(s)')
+        return '\n'.join(linhas)
+
+    # Intencao: menores / mais baratas
+    if any(w in p for w in ['menor', 'menore', 'mais barato', 'mais barata', 'menor valor', 'barato', 'barata', 'minimo']):
         notas_resp = sorted(notas_resp, key=lambda x: float(x.get('valor_total') or 0))
         qtd = n_pedido or 3
         notas_resp = notas_resp[:qtd]
         total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
         linhas = [
             f'As {qtd} menor(es) nota(s) fiscal(is) para "{pergunta}":',
-            f'• Total das {qtd} menores: R$ {total:,.2f}',
+            f'• Soma das {qtd} menores: R$ {total:,.2f}',
             '',
         ]
         for i, n in enumerate(notas_resp, 1):
             linhas.append(
                 f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
-                f'→ R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao","N/A")})'
+                f'-> R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao","N/A")})'
             )
         return '\n'.join(linhas)
 
-    # Detectar intenção: "maiores", "mais caras", "maior valor"
-    if any(w in p for w in ['maior', 'maiore', 'mais caro', 'mais cara', 'maior valor', 'caro']):
+    # Intencao: maiores / mais caras
+    if any(w in p for w in ['maior', 'maiore', 'mais caro', 'mais cara', 'maior valor', 'caro', 'cara', 'maximo']):
         notas_resp = sorted(notas_resp, key=lambda x: float(x.get('valor_total') or 0), reverse=True)
         qtd = n_pedido or 3
         notas_resp = notas_resp[:qtd]
         total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
         linhas = [
             f'As {qtd} maior(es) nota(s) fiscal(is) para "{pergunta}":',
-            f'• Total das {qtd} maiores: R$ {total:,.2f}',
+            f'• Soma das {qtd} maiores: R$ {total:,.2f}',
             '',
         ]
         for i, n in enumerate(notas_resp, 1):
             linhas.append(
                 f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
-                f'→ R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao","N/A")})'
+                f'-> R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao","N/A")})'
             )
         return '\n'.join(linhas)
 
-    # Detectar intenção: "total", "soma", "quanto gastei"
-    if any(w in p for w in ['total', 'soma', 'somatorio', 'somatório', 'quanto gast', 'valor total', 'custo total']):
+    # Intencao: total / soma / quanto gastei
+    if any(w in p for w in ['total', 'soma', 'somatorio', 'quanto gast', 'valor total', 'custo total', 'quanto foi', 'quanto cust']):
         total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
         fornecedores = sorted({n.get('fornecedor') for n in notas_resp if n.get('fornecedor')})
+        cats = sorted({n.get('categoria') for n in notas_resp if n.get('categoria')})
         linhas = [
             f'Total de gastos para "{pergunta}":',
-            f'• {len(notas_resp)} nota(s) encontrada(s)',
+            f'• {len(notas_resp)} nota(s) considerada(s)',
             f'• Valor total: R$ {total:,.2f}',
-            f'• Fornecedores: {", ".join(fornecedores[:5])}' + ('...' if len(fornecedores) > 5 else '.'),
         ]
+        if ano:
+            linhas.append(f'• Periodo: {ano}')
+        if cats:
+            linhas.append(f'• Categorias: {", ".join(cats[:4])}')
+        linhas.append(f'• Fornecedores: {", ".join(fornecedores[:5])}' + ('...' if len(fornecedores) > 5 else '.'))
         return '\n'.join(linhas)
 
-    # Resposta padrão
+    # Intencao: por periodo / data
+    if ano:
+        total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
+        fornecedores = sorted({n.get('fornecedor') for n in notas_resp if n.get('fornecedor')})
+        periodo = f'{mes}/{ano}' if mes else str(ano)
+        linhas = [
+            f'Notas fiscais do periodo {periodo} para "{pergunta}":',
+            f'• {len(notas_resp)} nota(s) encontrada(s)',
+            f'• Total do periodo: R$ {total:,.2f}',
+            f'• Fornecedores: {", ".join(fornecedores[:5])}' + ('...' if len(fornecedores) > 5 else '.'),
+            '',
+            f'Registros (top {min(5, len(notas_resp))}):'
+        ]
+        for i, n in enumerate(notas_resp[:5], 1):
+            linhas.append(
+                f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
+                f'(R$ {float(n.get("valor_total") or 0):,.2f} em {n.get("data_emissao","N/A")})'
+            )
+        return '\n'.join(linhas)
+
+    # Resposta padrao
     total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
     fornecedores = sorted({n.get('fornecedor') for n in notas_resp if n.get('fornecedor')})
     qtd = n_pedido or 5
