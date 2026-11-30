@@ -286,6 +286,9 @@ def _busca_sql_ordenada(db, intencao: dict, filtro_tokens: list[str] | None = No
     """)
 
     rows = db.execute(query).fetchall()
+    if not rows and filtro_tokens:
+        # Se o filtro por token não encontrou nada, busca sem filtro de texto
+        return _busca_sql_ordenada(db, intencao, filtro_tokens=None)
     return [
         {
             "numero_nf": r[0],
@@ -485,8 +488,9 @@ def busca_embeddings(pergunta: str, db, top_k: int = 10) -> dict:
 
     # Se for intenção quantitativa, SQL direto é mais correto do que vetor
     if intencao['tipo'] in ('menor', 'maior', 'total'):
-        stopwords_q = {"de","da","do","quero","valor","das","menores","maiores","notas","nota",
-                       "mais","qual","quais","me","mostre","liste","é","o","a","os","as"}
+        stopwords_q = {"de","da","do","das","dos","quero","valor","das","menores","maiores","menor","maior",
+                       "notas","nota","fiscais","fiscal","mais","qual","quais","me","mostre","liste","é","o","a","os","as",
+                       "barata","barato","cara","caro","total","soma","gasto","gastei","registrado","registrada"}
         tokens = [t.lower() for t in re.findall(r'\b\w{3,}\b', pergunta)
                   if t.lower() not in stopwords_q]
         busca_intencao = intencao if intencao['tipo'] != 'total' else {'tipo': 'maior', 'quantidade': 50}
