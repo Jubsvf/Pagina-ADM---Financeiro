@@ -35,10 +35,31 @@ def _gemini_client():
     return genai.Client(api_key=GEMINI_API_KEY)
 
 
-def _gerar_resposta_llm(contexto: str, pergunta: str, modo: str) -> str:
+def _gerar_resposta_local(notas: list[dict], pergunta: str, modo: str) -> str:
+    """Gera resposta estruturada local caso a API do Gemini não esteja disponível."""
+    if not notas:
+        return f"Nenhuma nota fiscal encontrada para a consulta: \"{pergunta}\"."
+    total = sum(float(n.get("valor_total") or 0) for n in notas)
+    fornecedores = sorted({n.get("fornecedor") for n in notas if n.get("fornecedor")})
+    linhas = [
+        f"Resumo da busca ({modo}) para \"{pergunta}\":",
+        f"• {len(notas)} nota(s) fiscal(is) encontrada(s), totalizando R$ {total:,.2f}.",
+        f"• Fornecedores envolvidos: {', '.join(fornecedores[:5])}" + ("..." if len(fornecedores) > 5 else "."),
+        "",
+        "Principais registros:"
+    ]
+    for i, n in enumerate(notas[:5], 1):
+        linhas.append(
+            f"{i}. NF {n.get('numero_nf', 'N/A')} — {n.get('fornecedor', 'N/A')} "
+            f"(R$ {float(n.get('valor_total') or 0):,.2f} em {n.get('data_emissao', 'N/A')})"
+        )
+    return "\n".join(linhas)
+
+
+def _gerar_resposta_llm(contexto: str, pergunta: str, modo: str, notas: list[dict] | None = None) -> str:
     """Envia contexto + pergunta para o Gemini e retorna resposta elaborada."""
     if not GEMINI_API_KEY:
-        return "⚠️ GEMINI_API_KEY não configurada. Configure no arquivo .env para habilitar respostas da IA."
+        return _gerar_resposta_local(notas or [], pergunta, modo)
 
     prompt = f"""Você é um assistente financeiro especializado em agronegócio.
 O usuário fez a seguinte pergunta sobre as notas fiscais registradas no sistema:
@@ -69,9 +90,9 @@ Responda em português brasileiro."""
                     return resp.text.strip()
             except Exception:
                 continue
-        return "❌ Não foi possível conectar ao Gemini. Verifique a chave de API."
-    except Exception as e:
-        return f"❌ Erro ao chamar Gemini: {e}"
+        return _gerar_resposta_local(notas or [], pergunta, modo)
+    except Exception:
+        return _gerar_resposta_local(notas or [], pergunta, modo)
 
 
 def _formatar_contexto_notas(notas: list[dict], limite: int = 15) -> str:
@@ -149,7 +170,7 @@ def busca_simples(pergunta: str, db) -> dict:
     ]
 
     contexto = _formatar_contexto_notas(notas)
-    resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Simples (busca por palavras-chave)")
+    resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Simples (busca por palavras-chave)", notas=notas)
 
     return {
         "modo": "simples",
@@ -318,7 +339,7 @@ def busca_embeddings(pergunta: str, db, top_k: int = 10) -> dict:
     ]
 
     contexto = _formatar_contexto_notas(notas)
-    resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Semântico (embeddings + similaridade de cosseno)")
+    resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Semântico (embeddings + similaridade de cosseno)", notas=notas)
 
     return {
         "modo": "embeddings",
