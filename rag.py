@@ -1,27 +1,81 @@
 """
 rag.py — Módulo de Busca com RAG (Retrieval-Augmented Generation)
 
-Implementa dois modos:
-  1. RAG Simples    — busca por palavras-chave (SQL ILIKE) + resposta via Gemini
-  2. RAG Embeddings — busca semântica por similaridade de cosseno + Gemini
+Implementa dois modos consistentes sobre o banco de dados:
+  1. RAG Simples    — busca estruturada (SQL + normalização de palavras-chave) + resposta via Gemini
+  2. RAG Embeddings — busca semântica por similaridade de cosseno alinhada aos filtros estruturados + Gemini
 """
 
 from __future__ import annotations
-import os
+import calendar
+import datetime
+import hashlib
 import json
 import math
+import os
 import re
+import unicodedata
 from dotenv import load_dotenv
 
 load_dotenv(override=True)
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-
 
 # ─── HELPERS ──────────────────────────────────────────────────────────────────
 
+_MESES = {
+    "janeiro": 1,
+    "fevereiro": 2,
+    "marco": 3,
+    "abril": 4,
+    "maio": 5,
+    "junho": 6,
+    "julho": 7,
+    "agosto": 8,
+    "setembro": 9,
+    "outubro": 10,
+    "novembro": 11,
+    "dezembro": 12,
+}
+
+_STOPWORDS = {
+    "de", "da", "do", "das", "dos", "em", "no", "na", "nos", "nas",
+    "o", "a", "os", "as", "um", "uma", "uns", "umas", "e", "ou", "é",
+    "que", "para", "pra", "com", "sem", "por", "sobre", "entre",
+    "quais", "qual", "quanto", "quantas", "quantos", "quantidade",
+    "contar", "conte", "me", "mostre", "liste", "busque", "encontre",
+    "ha", "existe", "existem", "quero", "saber", "valor", "valores",
+    "total", "soma", "somatorio", "gasto", "gastos", "gastei", "custo", "custos",
+    "menor", "menores", "maior", "maiores", "barato", "barata", "baratos", "baratas",
+    "caro", "cara", "caros", "caras", "minimo", "maximo", "mais", "menos",
+    "nota", "notas", "fiscal", "fiscais", "nf", "nfs",
+    "registrado", "registrada", "registrados", "registradas",
+    "foram", "foi", "sao", "era", "eram", "teve", "tiveram",
+    "emitida", "emitidas", "emitido", "emitidos",
+    "comprada", "compradas", "comprado", "comprados",
+    "feita", "feitas", "feito", "feitos", "realizada", "realizadas",
+    "ano", "anos", "mes", "meses", "periodo", "periodos", "data",
+    "top", "relacionadas", "relacionados", "relacionada", "relacionado",
+}
+
+
+def _get_gemini_api_key() -> str:
+    """Obtém a chave Gemini atual (incluindo atualizações em runtime)."""
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def _normalizar_texto(texto: str) -> str:
+    """Remove acentos e converte para minúsculas."""
+    if not texto:
+        return ""
+    nfkd = unicodedata.normalize("NFKD", texto)
+    sem_acento = "".join(c for c in nfkd if not unicodedata.combining(c))
+    return sem_acento.lower()
+
+
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     """Similaridade de cosseno entre dois vetores."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     norm_a = math.sqrt(sum(x * x for x in a))
     norm_b = math.sqrt(sum(y * y for y in b))
@@ -32,154 +86,420 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
 
 def _gemini_client():
     from google import genai
-    return genai.Client(api_key=GEMINI_API_KEY)
+    return genai.Client(api_key=_get_gemini_api_key())
 
 
-def _extrair_numero_pergunta(pergunta: str) -> int | None:
-    """Extrai número explícito da pergunta (ex: 'as 3 menores', 'top 5')."""
-    m = re.search(r'\b(\d+)\b', pergunta)
-    return int(m.group(1)) if m else None
-
-
-def _extrair_ano_mes(pergunta: str) -> tuple:
-    """Extrai ano e/ou mês da pergunta (ex: 'em 2025', 'janeiro de 2024')."""
-    meses = {
-        'janeiro': 1, 'fevereiro': 2, 'marco': 3, 'marco': 3, 'abril': 4,
-        'maio': 5, 'junho': 6, 'julho': 7, 'agosto': 8,
-        'setembro': 9, 'outubro': 10, 'novembro': 11, 'dezembro': 12
-    }
-    p = pergunta.lower()
-    ano_m = re.search(r'\b(202[0-9]|201[0-9])\b', p)
+def _extrair_ano_mes(pergunta: str) -> tuple[int | None, int | None]:
+    """Extrai ano e/ou mês da pergunta (ex: 'em 2025', 'março de 2024')."""
+    p = _normalizar_texto(pergunta)
+    ano_m = re.search(r"\b(202[0-9]|201[0-9]|203[0-9])\b", p)
     ano = int(ano_m.group(1)) if ano_m else None
     mes = None
-    for nome, num in meses.items():
-        if nome in p:
+    for nome, num in _MESES.items():
+        if re.search(rf"\b{nome}\b", p):
             mes = num
             break
     return ano, mes
 
 
+def _extrair_numero_pergunta(pergunta: str, ano: int | None = None) -> int | None:
+    """Extrai número explícito de quantidade (ex: 'as 3 menores', 'top 5'), ignorando anos."""
+    for m in re.finditer(r"\b(\d+)\b", pergunta):
+        num = int(m.group(1))
+        if ano is not None and num == ano:
+            continue
+        if 2010 <= num <= 2039:
+            continue
+        return num
+    return None
+
+
+def _detectar_intencao(pergunta: str) -> dict:
+    """
+    Detecta intenção quantitativa na pergunta.
+    Retorna dict com 'tipo' (None | 'menor' | 'maior' | 'contagem' | 'total') e 'quantidade'.
+    """
+    p = _normalizar_texto(pergunta)
+    ano, _ = _extrair_ano_mes(pergunta)
+    n = _extrair_numero_pergunta(pergunta, ano=ano)
+
+    if any(w in p for w in ["menor", "menore", "mais barato", "mais barata", "menor valor", "barato", "barata", "minimo"]):
+        return {"tipo": "menor", "quantidade": n or 3}
+    if any(w in p for w in ["maior", "maiore", "mais caro", "mais cara", "maior valor", "caro", "cara", "maximo"]):
+        return {"tipo": "maior", "quantidade": n or 3}
+    if any(w in p for w in ["quantas", "quantos", "quantidade", "contar", "conte"]):
+        return {"tipo": "contagem", "quantidade": None}
+    if any(w in p for w in ["total", "soma", "somatorio", "quanto gast", "valor total", "custo total", "quanto foi", "quanto cust"]):
+        return {"tipo": "total", "quantidade": None}
+    return {"tipo": None, "quantidade": n}
+
+
+def _variantes_token(tok: str) -> set[str]:
+    """Gera variações simples de singular/plural em português para o token normalizado."""
+    variantes = {tok}
+    if tok.endswith("oes") and len(tok) > 4:
+        variantes.add(tok[:-3] + "ao")
+    elif tok.endswith("ais") and len(tok) > 4:
+        variantes.add(tok[:-3] + "al")
+    elif tok.endswith("eis") and len(tok) > 4:
+        variantes.add(tok[:-3] + "el")
+    elif tok.endswith("is") and len(tok) > 4:
+        variantes.add(tok[:-2] + "il")
+        variantes.add(tok[:-1])
+    elif tok.endswith("ns") and len(tok) > 3:
+        variantes.add(tok[:-2] + "m")
+    elif tok.endswith(("res", "zes", "ses")) and len(tok) > 5:
+        variantes.add(tok[:-2])
+    elif tok.endswith("es") and len(tok) > 4:
+        variantes.add(tok[:-1])
+    elif tok.endswith("s") and len(tok) > 3:
+        variantes.add(tok[:-1])
+    return {v for v in variantes if len(v) >= 3}
+
+
+def _extrair_tokens_busca(pergunta: str, ano: int | None = None, mes: int | None = None) -> tuple[list[str], bool]:
+    """
+    Extrai tokens normalizados relevantes para filtro textual e indica se há conjunção
+    ('e'/'ou') entre termos (caso em que qualquer termo deve casar).
+    """
+    p_norm = _normalizar_texto(pergunta)
+    ignorar = set(_STOPWORDS)
+    if ano is not None:
+        ignorar.add(str(ano))
+    if mes is not None:
+        ignorar.update(_MESES.keys())
+
+    raw_tokens = re.findall(r"\b\w{3,}\b", p_norm)
+    tokens = []
+    for t in raw_tokens:
+        if t.isdigit():
+            continue
+        if t not in ignorar and t not in tokens:
+            tokens.append(t)
+
+    # Verifica se existe 'e' ou 'ou' ligando diretamente dois tokens relevantes
+    modo_ou = False
+    if len(tokens) >= 2:
+        for i in range(len(tokens) - 1):
+            t1 = re.escape(tokens[i])
+            t2 = re.escape(tokens[i + 1])
+            if re.search(rf"\b{t1}\s+(?:e|ou)\s+{t2}\b", p_norm):
+                modo_ou = True
+                break
+
+    return tokens[:8], modo_ou
+
+
+def _garantir_coluna_embedding(db) -> bool:
+    """Garante que a coluna 'embedding' exista em contas_a_pagar (SQLite e PostgreSQL)."""
+    from sqlalchemy import text as sql_text
+
+    try:
+        db.execute(sql_text("SELECT embedding FROM contas_a_pagar LIMIT 1"))
+        return True
+    except Exception:
+        try:
+            db.rollback()
+            db.execute(sql_text("ALTER TABLE contas_a_pagar ADD COLUMN embedding TEXT"))
+            db.commit()
+            return True
+        except Exception as e:
+            db.rollback()
+            print(f"[RAG] Erro ao criar coluna embedding: {e}")
+            return False
+
+
+def _consultar_notas_base(
+    db,
+    ano: int | None = None,
+    mes: int | None = None,
+    ordem: str = "data_desc",
+    incluir_embedding: bool = False,
+) -> list[dict]:
+    """
+    Consulta notas ativas no banco (compatível com SQLite e PostgreSQL),
+    filtrando por período quando informado e deduplicando múltiplas classificações.
+    """
+    from sqlalchemy import text as sql_text
+
+    tem_embedding = _garantir_coluna_embedding(db) if incluir_embedding else False
+
+    filtros = ["cp.ativo = TRUE"]
+    params: dict = {}
+
+    if ano is not None:
+        if mes is not None:
+            ultimo_dia = calendar.monthrange(ano, mes)[1]
+            params["dt_ini"] = datetime.date(ano, mes, 1)
+            params["dt_fim"] = datetime.date(ano, mes, ultimo_dia)
+        else:
+            params["dt_ini"] = datetime.date(ano, 1, 1)
+            params["dt_fim"] = datetime.date(ano, 12, 31)
+        filtros.append("cp.data_emissao >= :dt_ini AND cp.data_emissao <= :dt_fim")
+
+    order_sql = {
+        "valor_asc": "cp.valor_total ASC, cp.id ASC",
+        "valor_desc": "cp.valor_total DESC, cp.id DESC",
+        "data_desc": "cp.data_emissao DESC, cp.id DESC",
+    }.get(ordem, "cp.data_emissao DESC, cp.id DESC")
+
+    col_emb = ", cp.embedding" if tem_embedding else ", NULL AS embedding"
+    where_sql = " AND ".join(filtros)
+    query = sql_text(f"""
+        SELECT
+            cp.id,
+            cp.numero_nf,
+            f.razao_social AS fornecedor,
+            cp.data_emissao,
+            cp.valor_total,
+            cp.descricao_produtos,
+            td.categoria
+            {col_emb}
+        FROM contas_a_pagar cp
+        JOIN fornecedores f ON f.id = cp.fornecedor_id
+        LEFT JOIN classificacoes_conta_pagar ccp ON ccp.conta_pagar_id = cp.id
+        LEFT JOIN tipos_despesa td ON td.id = ccp.tipo_despesa_id
+        WHERE {where_sql}
+        ORDER BY {order_sql}
+    """)
+
+    rows = db.execute(query, params).fetchall()
+    notas_por_id: dict[int, dict] = {}
+    ordem_ids: list[int] = []
+
+    for row_id, numero_nf, fornecedor, data_emissao, valor_total, desc, categoria, embedding in rows:
+        if row_id not in notas_por_id:
+            ordem_ids.append(row_id)
+            notas_por_id[row_id] = {
+                "id": row_id,
+                "numero_nf": numero_nf,
+                "fornecedor": fornecedor or "",
+                "data_emissao": str(data_emissao),
+                "valor_total": float(valor_total) if valor_total else 0.0,
+                "descricao_produtos": desc or "",
+                "categoria": categoria or "",
+                "_categorias": [categoria] if categoria else [],
+                "_embedding": embedding,
+            }
+        elif categoria and categoria not in notas_por_id[row_id]["_categorias"]:
+            notas_por_id[row_id]["_categorias"].append(categoria)
+            notas_por_id[row_id]["categoria"] = ", ".join(notas_por_id[row_id]["_categorias"])
+
+    return [notas_por_id[rid] for rid in ordem_ids]
+
+
+def _texto_pesquisavel_nota(nota: dict) -> str:
+    """Retorna texto normalizado pesquisável da nota (produtos, fornecedor, categoria e NF)."""
+    return _normalizar_texto(
+        f"{nota.get('descricao_produtos', '')} "
+        f"{nota.get('fornecedor', '')} "
+        f"{nota.get('categoria', '')} "
+        f"{nota.get('numero_nf', '')}"
+    )
+
+
+def _filtrar_notas_por_tokens(notas: list[dict], tokens: list[str], modo_ou: bool = False) -> list[dict]:
+    """
+    Filtra notas usando normalização de acentos e singular/plural em português.
+    Quando não há conjunção ('e'/'ou'), exige todos os tokens; caso contrário exige ao menos um.
+    """
+    if not tokens:
+        return list(notas)
+
+    grupos_variantes = [_variantes_token(t) for t in tokens]
+    selecionadas: list[tuple[int, dict]] = []
+
+    for nota in notas:
+        texto = _texto_pesquisavel_nota(nota)
+        hits = 0
+        for variantes in grupos_variantes:
+            if any(re.search(rf"\b{re.escape(v)}", texto) for v in variantes):
+                hits += 1
+
+        if modo_ou:
+            if hits > 0:
+                selecionadas.append((hits, nota))
+        else:
+            if hits == len(grupos_variantes):
+                selecionadas.append((hits, nota))
+
+    return [n for _, n in selecionadas]
+
+
+def _limpar_nota_publica(nota: dict, incluir_similaridade: float | None = None) -> dict:
+    """Remove campos internos de controle antes de serializar na resposta JSON."""
+    item = {
+        "numero_nf": nota.get("numero_nf"),
+        "fornecedor": nota.get("fornecedor"),
+        "data_emissao": nota.get("data_emissao"),
+        "valor_total": nota.get("valor_total", 0.0),
+        "descricao_produtos": nota.get("descricao_produtos", ""),
+        "categoria": nota.get("categoria", ""),
+    }
+    if incluir_similaridade is not None:
+        item["similaridade"] = round(incluir_similaridade, 4)
+    return item
+
+
 def _gerar_resposta_local(notas: list[dict], pergunta: str, modo: str) -> str:
-    """Gera resposta estruturada local inteligente quando a API do Gemini nao esta disponivel."""
+    """Gera resposta estruturada local inteligente quando a API do Gemini não está disponível."""
     if not notas:
         return f'Nenhuma nota fiscal encontrada para a consulta: "{pergunta}".'
 
-    p = pergunta.lower()
+    p = _normalizar_texto(pergunta)
     notas_resp = list(notas)
-    n_pedido = _extrair_numero_pergunta(pergunta)
     ano, mes = _extrair_ano_mes(pergunta)
+    n_pedido = _extrair_numero_pergunta(pergunta, ano=ano)
 
-    # Intencao: quantas notas / contagem
-    if any(w in p for w in ['quantas', 'quantos', 'quantidade', 'contar', 'conte']):
-        cats = {}
+    # Intenção: quantas notas / contagem
+    if any(w in p for w in ["quantas", "quantos", "quantidade", "contar", "conte"]):
+        cats: dict[str, int] = {}
+        total = 0.0
         for n in notas_resp:
-            cat = n.get('categoria') or 'Sem categoria'
+            cat = n.get("categoria") or "Sem categoria"
             cats[cat] = cats.get(cat, 0) + 1
+            total += float(n.get("valor_total") or 0)
         linhas = [
             f'Contagem de notas para "{pergunta}":',
-            f'• Total: {len(notas_resp)} nota(s) encontrada(s)',
-            '• Por categoria:',
+            f"• Total: {len(notas_resp)} nota(s) encontrada(s)",
+            f"• Valor total: R$ {total:,.2f}",
+            "• Por categoria:",
         ]
         for cat, cnt in sorted(cats.items(), key=lambda x: -x[1]):
-            linhas.append(f'   - {cat}: {cnt} nota(s)')
-        return '\n'.join(linhas)
+            linhas.append(f"   - {cat}: {cnt} nota(s)")
+        return "\n".join(linhas)
 
-    # Intencao: menores / mais baratas
-    if any(w in p for w in ['menor', 'menore', 'mais barato', 'mais barata', 'menor valor', 'barato', 'barata', 'minimo']):
-        notas_resp = sorted(notas_resp, key=lambda x: float(x.get('valor_total') or 0))
+    # Intenção: menores / mais baratas
+    if any(w in p for w in ["menor", "menore", "mais barato", "mais barata", "menor valor", "barato", "barata", "minimo"]):
+        notas_resp = sorted(notas_resp, key=lambda x: float(x.get("valor_total") or 0))
         qtd = n_pedido or 3
         notas_resp = notas_resp[:qtd]
-        total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
+        total = sum(float(n.get("valor_total") or 0) for n in notas_resp)
         linhas = [
             f'As {qtd} menor(es) nota(s) fiscal(is) para "{pergunta}":',
-            f'• Soma das {qtd} menores: R$ {total:,.2f}',
-            '',
+            f"• Soma das {qtd} menores: R$ {total:,.2f}",
+            "",
         ]
         for i, n in enumerate(notas_resp, 1):
             linhas.append(
-                f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
-                f'-> R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao","N/A")})'
+                f'{i}. NF {n.get("numero_nf", "N/A")} — {n.get("fornecedor", "N/A")} '
+                f'-> R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao", "N/A")})'
             )
-        return '\n'.join(linhas)
+        return "\n".join(linhas)
 
-    # Intencao: maiores / mais caras
-    if any(w in p for w in ['maior', 'maiore', 'mais caro', 'mais cara', 'maior valor', 'caro', 'cara', 'maximo']):
-        notas_resp = sorted(notas_resp, key=lambda x: float(x.get('valor_total') or 0), reverse=True)
+    # Intenção: maiores / mais caras
+    if any(w in p for w in ["maior", "maiore", "mais caro", "mais cara", "maior valor", "caro", "cara", "maximo"]):
+        notas_resp = sorted(notas_resp, key=lambda x: float(x.get("valor_total") or 0), reverse=True)
         qtd = n_pedido or 3
         notas_resp = notas_resp[:qtd]
-        total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
+        total = sum(float(n.get("valor_total") or 0) for n in notas_resp)
         linhas = [
             f'As {qtd} maior(es) nota(s) fiscal(is) para "{pergunta}":',
-            f'• Soma das {qtd} maiores: R$ {total:,.2f}',
-            '',
+            f"• Soma das {qtd} maiores: R$ {total:,.2f}",
+            "",
         ]
         for i, n in enumerate(notas_resp, 1):
             linhas.append(
-                f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
-                f'-> R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao","N/A")})'
+                f'{i}. NF {n.get("numero_nf", "N/A")} — {n.get("fornecedor", "N/A")} '
+                f'-> R$ {float(n.get("valor_total") or 0):,.2f} (em {n.get("data_emissao", "N/A")})'
             )
-        return '\n'.join(linhas)
+        return "\n".join(linhas)
 
-    # Intencao: total / soma / quanto gastei
-    if any(w in p for w in ['total', 'soma', 'somatorio', 'quanto gast', 'valor total', 'custo total', 'quanto foi', 'quanto cust']):
-        total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
-        fornecedores = sorted({n.get('fornecedor') for n in notas_resp if n.get('fornecedor')})
-        cats = sorted({n.get('categoria') for n in notas_resp if n.get('categoria')})
+    # Intenção: total / soma / quanto gastei
+    if any(w in p for w in ["total", "soma", "somatorio", "quanto gast", "valor total", "custo total", "quanto foi", "quanto cust"]):
+        total = sum(float(n.get("valor_total") or 0) for n in notas_resp)
+        fornecedores = sorted({n.get("fornecedor") for n in notas_resp if n.get("fornecedor")})
+        cats = sorted({n.get("categoria") for n in notas_resp if n.get("categoria")})
         linhas = [
             f'Total de gastos para "{pergunta}":',
-            f'• {len(notas_resp)} nota(s) considerada(s)',
-            f'• Valor total: R$ {total:,.2f}',
+            f"• {len(notas_resp)} nota(s) considerada(s)",
+            f"• Valor total: R$ {total:,.2f}",
         ]
         if ano:
-            linhas.append(f'• Periodo: {ano}')
+            linhas.append(f"• Período: {f'{mes}/{ano}' if mes else ano}")
         if cats:
-            linhas.append(f'• Categorias: {", ".join(cats[:4])}')
-        linhas.append(f'• Fornecedores: {", ".join(fornecedores[:5])}' + ('...' if len(fornecedores) > 5 else '.'))
-        return '\n'.join(linhas)
+            linhas.append(f"• Categorias: {', '.join(cats[:4])}")
+        linhas.append(f"• Fornecedores: {', '.join(fornecedores[:5])}" + ("..." if len(fornecedores) > 5 else "."))
+        return "\n".join(linhas)
 
-    # Intencao: por periodo / data
+    # Intenção: por período / data
     if ano:
-        total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
-        fornecedores = sorted({n.get('fornecedor') for n in notas_resp if n.get('fornecedor')})
-        periodo = f'{mes}/{ano}' if mes else str(ano)
+        total = sum(float(n.get("valor_total") or 0) for n in notas_resp)
+        fornecedores = sorted({n.get("fornecedor") for n in notas_resp if n.get("fornecedor")})
+        periodo = f"{mes}/{ano}" if mes else str(ano)
         linhas = [
-            f'Notas fiscais do periodo {periodo} para "{pergunta}":',
-            f'• {len(notas_resp)} nota(s) encontrada(s)',
-            f'• Total do periodo: R$ {total:,.2f}',
-            f'• Fornecedores: {", ".join(fornecedores[:5])}' + ('...' if len(fornecedores) > 5 else '.'),
-            '',
-            f'Registros (top {min(5, len(notas_resp))}):'
+            f'Notas fiscais do período {periodo} para "{pergunta}":',
+            f"• {len(notas_resp)} nota(s) encontrada(s)",
+            f"• Total do período: R$ {total:,.2f}",
+            f"• Fornecedores: {', '.join(fornecedores[:5])}" + ("..." if len(fornecedores) > 5 else "."),
+            "",
+            f"Registros (top {min(5, len(notas_resp))}):",
         ]
         for i, n in enumerate(notas_resp[:5], 1):
             linhas.append(
-                f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
-                f'(R$ {float(n.get("valor_total") or 0):,.2f} em {n.get("data_emissao","N/A")})'
+                f'{i}. NF {n.get("numero_nf", "N/A")} — {n.get("fornecedor", "N/A")} '
+                f'(R$ {float(n.get("valor_total") or 0):,.2f} em {n.get("data_emissao", "N/A")})'
             )
-        return '\n'.join(linhas)
+        return "\n".join(linhas)
 
-    # Resposta padrao
-    total = sum(float(n.get('valor_total') or 0) for n in notas_resp)
-    fornecedores = sorted({n.get('fornecedor') for n in notas_resp if n.get('fornecedor')})
+    # Resposta padrão
+    total = sum(float(n.get("valor_total") or 0) for n in notas_resp)
+    fornecedores = sorted({n.get("fornecedor") for n in notas_resp if n.get("fornecedor")})
     qtd = n_pedido or 5
     linhas = [
         f'Resumo da busca ({modo}) para "{pergunta}":',
-        f'• {len(notas_resp)} nota(s) fiscal(is) encontrada(s), totalizando R$ {total:,.2f}.',
-        f'• Fornecedores envolvidos: {", ".join(fornecedores[:5])}' + ('...' if len(fornecedores) > 5 else '.'),
-        '',
-        f'Principais registros (top {min(qtd, len(notas_resp))}):'
+        f"• {len(notas_resp)} nota(s) fiscal(is) encontrada(s), totalizando R$ {total:,.2f}.",
+        f"• Fornecedores envolvidos: {', '.join(fornecedores[:5])}" + ("..." if len(fornecedores) > 5 else "."),
+        "",
+        f"Principais registros (top {min(qtd, len(notas_resp))}):",
     ]
     for i, n in enumerate(notas_resp[:qtd], 1):
         linhas.append(
-            f'{i}. NF {n.get("numero_nf","N/A")} — {n.get("fornecedor","N/A")} '
-            f'(R$ {float(n.get("valor_total") or 0):,.2f} em {n.get("data_emissao","N/A")})'
+            f'{i}. NF {n.get("numero_nf", "N/A")} — {n.get("fornecedor", "N/A")} '
+            f'(R$ {float(n.get("valor_total") or 0):,.2f} em {n.get("data_emissao", "N/A")})'
         )
-    return '\n'.join(linhas)
+    return "\n".join(linhas)
+
+
+def _formatar_contexto_notas(notas: list[dict], limite: int = 15) -> str:
+    """Formata resumo estatístico + amostra das notas para o LLM."""
+    if not notas:
+        return "Nenhuma nota encontrada."
+
+    total = sum(float(n.get("valor_total") or 0) for n in notas)
+    categorias = sorted({n.get("categoria") for n in notas if n.get("categoria")})
+    fornecedores = sorted({n.get("fornecedor") for n in notas if n.get("fornecedor")})
+
+    linhas = [
+        "RESUMO EXATO DO CONJUNTO ENCONTRADO:",
+        f"- Quantidade total de notas encontradas: {len(notas)}",
+        f"- Valor total somado de todas as {len(notas)} notas: R$ {total:,.2f}",
+        f"- Categorias: {', '.join(categorias) if categorias else 'N/A'}",
+        f"- Fornecedores ({len(fornecedores)}): {', '.join(fornecedores[:10])}" + ("..." if len(fornecedores) > 10 else ""),
+        "",
+        f"AMOSTRA DOS REGISTROS (mostrando {min(len(notas), limite)} de {len(notas)}):",
+    ]
+    for i, n in enumerate(notas[:limite], 1):
+        linhas.append(
+            f"{i}. NF {n.get('numero_nf', 'N/A')} | "
+            f"Fornecedor: {n.get('fornecedor', 'N/A')} | "
+            f"Categoria: {n.get('categoria', 'N/A')} | "
+            f"Data: {n.get('data_emissao', 'N/A')} | "
+            f"Valor: R$ {float(n.get('valor_total') or 0):,.2f} | "
+            f"Descrição: {str(n.get('descricao_produtos', 'N/A'))[:120]}"
+        )
+    if len(notas) > limite:
+        linhas.append(f"... e mais {len(notas) - limite} nota(s) incluídas no resumo exato acima.")
+    return "\n".join(linhas)
 
 
 def _gerar_resposta_llm(contexto: str, pergunta: str, modo: str, notas: list[dict] | None = None) -> str:
-    """Envia contexto + pergunta para o Gemini e retorna resposta elaborada."""
-    if not GEMINI_API_KEY:
-        return _gerar_resposta_local(notas or [], pergunta, modo)
+    """Envia contexto + pergunta para o Gemini e retorna resposta elaborada (com fallback local)."""
+    if not notas:
+        return f'Nenhuma nota fiscal encontrada para a consulta: "{pergunta}".'
+
+    if not _get_gemini_api_key():
+        return _gerar_resposta_local(notas, pergunta, modo)
 
     prompt = f"""Você é um assistente financeiro especializado em agronegócio.
 O usuário fez a seguinte pergunta sobre as notas fiscais registradas no sistema:
@@ -191,8 +511,7 @@ MODO DE BUSCA UTILIZADO: {modo}
 DADOS ENCONTRADOS NO BANCO DE DADOS:
 {contexto}
 
-Com base APENAS nos dados acima, responda a pergunta de forma clara, objetiva e bem estruturada.
-Se os dados não forem suficientes para responder completamente, diga isso claramente.
+Com base APENAS nos dados acima (use sempre os números exatos do RESUMO EXATO quando responder sobre quantidades e somas totais), responda a pergunta de forma clara, objetiva e bem estruturada.
 Use formatação com listas e valores monetários em R$ quando apropriado.
 Responda em português brasileiro."""
 
@@ -210,189 +529,78 @@ Responda em português brasileiro."""
                     return resp.text.strip()
             except Exception:
                 continue
-        return _gerar_resposta_local(notas or [], pergunta, modo)
+        return _gerar_resposta_local(notas, pergunta, modo)
     except Exception:
-        return _gerar_resposta_local(notas or [], pergunta, modo)
+        return _gerar_resposta_local(notas, pergunta, modo)
 
 
-def _formatar_contexto_notas(notas: list[dict], limite: int = 15) -> str:
-    """Formata lista de notas como texto para o LLM."""
-    if not notas:
-        return "Nenhuma nota encontrada."
-    linhas = []
-    for i, n in enumerate(notas[:limite], 1):
-        linhas.append(
-            f"{i}. NF {n.get('numero_nf', 'N/A')} | "
-            f"Fornecedor: {n.get('fornecedor', 'N/A')} | "
-            f"Data: {n.get('data_emissao', 'N/A')} | "
-            f"Valor: R$ {n.get('valor_total', 0):,.2f} | "
-            f"Descrição: {n.get('descricao_produtos', 'N/A')[:120]}"
-        )
-    if len(notas) > limite:
-        linhas.append(f"... e mais {len(notas) - limite} nota(s) encontrada(s).")
-    return "\n".join(linhas)
+def _recuperar_notas_estruturado(pergunta: str, db, incluir_embedding: bool = False) -> dict:
+    """
+    Pipeline unificado de recuperação estruturada usado por ambos os modos para garantir
+    consistência em filtros temporais, intenções quantitativas e normalização lexical.
+    """
+    intencao = _detectar_intencao(pergunta)
+    ano, mes = _extrair_ano_mes(pergunta)
+    tokens, modo_ou = _extrair_tokens_busca(pergunta, ano=ano, mes=mes)
+
+    ordem = "data_desc"
+    if intencao["tipo"] == "menor":
+        ordem = "valor_asc"
+    elif intencao["tipo"] == "maior":
+        ordem = "valor_desc"
+
+    candidatas = _consultar_notas_base(
+        db,
+        ano=ano,
+        mes=mes,
+        ordem=ordem,
+        incluir_embedding=incluir_embedding,
+    )
+    filtradas = _filtrar_notas_por_tokens(candidatas, tokens, modo_ou=modo_ou)
+
+    if intencao["tipo"] in ("menor", "maior"):
+        qtd = intencao["quantidade"] or 3
+        filtradas = filtradas[:qtd]
+
+    return {
+        "intencao": intencao,
+        "ano": ano,
+        "mes": mes,
+        "tokens": tokens,
+        "modo_ou": modo_ou,
+        "candidatas": candidatas,
+        "filtradas": filtradas,
+    }
 
 
 # ─── RAG SIMPLES ──────────────────────────────────────────────────────────────
 
-def _detectar_intencao(pergunta: str) -> dict:
-    """
-    Detecta intenção quantitativa na pergunta.
-    Retorna dict com 'tipo' (None | 'menor' | 'maior' | 'total') e 'quantidade'.
-    """
-    p = pergunta.lower()
-    n = _extrair_numero_pergunta(pergunta)
-
-    if any(w in p for w in ['menor', 'menore', 'mais barato', 'mais barata', 'menor valor', 'barato', 'barata', 'mínimo', 'minimo']):
-        return {'tipo': 'menor', 'quantidade': n or 3}
-    if any(w in p for w in ['maior', 'maiore', 'mais caro', 'mais cara', 'maior valor', 'caro', 'cara', 'máximo', 'maximo']):
-        return {'tipo': 'maior', 'quantidade': n or 3}
-    if any(w in p for w in ['total', 'soma', 'somatorio', 'somatório', 'quanto gast', 'valor total', 'custo total', 'quanto foi']):
-        return {'tipo': 'total', 'quantidade': None}
-    return {'tipo': None, 'quantidade': n}
-
-
-def _busca_sql_ordenada(db, intencao: dict, filtro_tokens: list[str] | None = None) -> list[dict]:
-    """Busca SQL ordenada por valor para intenções quantitativas."""
-    from sqlalchemy import text as sql_text
-
-    ordem = "ASC" if intencao['tipo'] == 'menor' else "DESC"
-    limite = intencao['quantidade'] or 10
-
-    if filtro_tokens:
-        condicoes = " OR ".join(
-            [f"LOWER(cp.descricao_produtos) LIKE LOWER('%{t}%') OR LOWER(f.razao_social) LIKE LOWER('%{t}%')"
-             for t in filtro_tokens[:5]]
-        )
-        where_extra = f"AND ({condicoes})"
-    else:
-        where_extra = ""
-
-    query = sql_text(f"""
-        SELECT
-            cp.numero_nf,
-            f.razao_social AS fornecedor,
-            cp.data_emissao,
-            cp.valor_total,
-            cp.descricao_produtos,
-            td.categoria
-        FROM contas_a_pagar cp
-        JOIN fornecedores f ON f.id = cp.fornecedor_id
-        LEFT JOIN classificacoes_conta_pagar ccp ON ccp.conta_pagar_id = cp.id
-        LEFT JOIN tipos_despesa td ON td.id = ccp.tipo_despesa_id
-        WHERE cp.ativo = TRUE {where_extra}
-        ORDER BY cp.valor_total {ordem}
-        LIMIT {limite}
-    """)
-
-    rows = db.execute(query).fetchall()
-    if not rows and filtro_tokens:
-        # Se o filtro por token não encontrou nada, busca sem filtro de texto
-        return _busca_sql_ordenada(db, intencao, filtro_tokens=None)
-    return [
-        {
-            "numero_nf": r[0],
-            "fornecedor": r[1],
-            "data_emissao": str(r[2]),
-            "valor_total": float(r[3]) if r[3] else 0.0,
-            "descricao_produtos": r[4] or "",
-            "categoria": r[5] or "",
-        }
-        for r in rows
-    ]
-
-
 def busca_simples(pergunta: str, db) -> dict:
     """
-    RAG Simples: extrai palavras da pergunta e faz busca ILIKE no banco.
-    Para intenções quantitativas (menor/maior/total), usa SQL ordenado.
+    RAG Simples: extrai intenções, período e palavras-chave normalizadas da pergunta
+    e busca no banco de dados.
     """
-    from sqlalchemy import text as sql_text
+    rec = _recuperar_notas_estruturado(pergunta, db, incluir_embedding=False)
+    intencao = rec["intencao"]
+    tokens = rec["tokens"]
+    notas_raw = rec["filtradas"]
 
-    intencao = _detectar_intencao(pergunta)
+    notas_publicas = [_limpar_nota_publica(n) for n in notas_raw]
+    notas_exib = notas_publicas if intencao["tipo"] in ("menor", "maior") else notas_publicas[:10]
 
-    # Extrai tokens de conteúdo (ignora stopwords e palavras quantitativas)
-    stopwords = {"de", "da", "do", "das", "dos", "em", "no", "na", "nos", "nas",
-                 "o", "a", "os", "as", "um", "uma", "e", "é", "que", "para",
-                 "com", "por", "sobre", "quais", "qual", "quanto", "quantas",
-                 "quantos", "me", "mostre", "liste", "busque", "encontre", "há",
-                 "quero", "valor", "das", "menores", "maiores", "notas", "nota"}
-    tokens = [t.lower() for t in re.findall(r'\b\w{3,}\b', pergunta)
-              if t.lower() not in stopwords]
-
-    # Se a intenção for quantitativa, usar SQL ordenado
-    if intencao['tipo'] in ('menor', 'maior'):
-        notas = _busca_sql_ordenada(db, intencao, filtro_tokens=tokens or None)
-        contexto = _formatar_contexto_notas(notas)
-        resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Simples (busca por palavras-chave)", notas=notas)
-        return {
-            "modo": "simples",
-            "tokens_buscados": tokens[:8],
-            "total_encontrado": len(notas),
-            "notas": notas,
-            "resposta": resposta,
-        }
-
-    if intencao['tipo'] == 'total':
-        # Busca todas as notas relevantes e soma
-        notas = _busca_sql_ordenada(db, {'tipo': 'maior', 'quantidade': 50}, filtro_tokens=tokens or None)
-        contexto = _formatar_contexto_notas(notas)
-        resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Simples (busca por palavras-chave)", notas=notas)
-        return {
-            "modo": "simples",
-            "tokens_buscados": tokens[:8],
-            "total_encontrado": len(notas),
-            "notas": notas[:10],
-            "resposta": resposta,
-        }
-
-    # Busca padrão por palavras-chave
-    if not tokens:
-        tokens = re.findall(r'\w+', pergunta.lower())
-
-    condicoes = " OR ".join(
-        [f"LOWER(cp.descricao_produtos) LIKE LOWER('%{t}%') OR LOWER(f.razao_social) LIKE LOWER('%{t}%')"
-         for t in tokens[:8]]
+    contexto = _formatar_contexto_notas(notas_publicas)
+    resposta = _gerar_resposta_llm(
+        contexto,
+        pergunta,
+        "RAG Simples (busca por palavras-chave)",
+        notas=notas_publicas,
     )
-
-    query = sql_text(f"""
-        SELECT
-            cp.numero_nf,
-            f.razao_social AS fornecedor,
-            cp.data_emissao,
-            cp.valor_total,
-            cp.descricao_produtos,
-            td.categoria
-        FROM contas_a_pagar cp
-        JOIN fornecedores f ON f.id = cp.fornecedor_id
-        LEFT JOIN classificacoes_conta_pagar ccp ON ccp.conta_pagar_id = cp.id
-        LEFT JOIN tipos_despesa td ON td.id = ccp.tipo_despesa_id
-        WHERE cp.ativo = TRUE AND ({condicoes if condicoes else '1=1'})
-        ORDER BY cp.data_emissao DESC
-        LIMIT 30
-    """)
-
-    rows = db.execute(query).fetchall()
-    notas = [
-        {
-            "numero_nf": r[0],
-            "fornecedor": r[1],
-            "data_emissao": str(r[2]),
-            "valor_total": float(r[3]) if r[3] else 0.0,
-            "descricao_produtos": r[4] or "",
-            "categoria": r[5] or "",
-        }
-        for r in rows
-    ]
-
-    contexto = _formatar_contexto_notas(notas)
-    resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Simples (busca por palavras-chave)", notas=notas)
 
     return {
         "modo": "simples",
-        "tokens_buscados": tokens[:8],
-        "total_encontrado": len(notas),
-        "notas": notas[:10],
+        "tokens_buscados": tokens,
+        "total_encontrado": len(notas_publicas),
+        "notas": notas_exib,
         "resposta": resposta,
     }
 
@@ -400,21 +608,23 @@ def busca_simples(pergunta: str, db) -> dict:
 # ─── RAG EMBEDDINGS ───────────────────────────────────────────────────────────
 
 def _gerar_embedding_local(texto: str, dim: int = 256) -> list[float]:
-    """Gera vetor semântico local (word + trigram hashing) normalizado como fallback."""
-    import hashlib
+    """Gera vetor semântico local (word + trigram hashing + singularização) normalizado."""
     vec = [0.0] * dim
-    clean = re.sub(r'[^\w\s]', ' ', texto.lower())
+    clean = re.sub(r"[^\w\s]", " ", _normalizar_texto(texto))
     palavras = clean.split()
-    tokens = list(palavras)
+    tokens: list[str] = []
     for p in palavras:
+        tokens.extend(_variantes_token(p) if len(p) >= 3 else [p])
         if len(p) >= 3:
             for i in range(len(p) - 2):
-                tokens.append(p[i:i+3])
+                tokens.append(p[i : i + 3])
+
     for tok in tokens:
-        h = int(hashlib.md5(tok.encode('utf-8')).hexdigest(), 16)
+        h = int(hashlib.md5(tok.encode("utf-8")).hexdigest(), 16)
         idx = h % dim
         sign = 1.0 if (h // dim) % 2 == 0 else -1.0
         vec[idx] += sign
+
     norm = math.sqrt(sum(x * x for x in vec))
     if norm > 0:
         vec = [round(x / norm, 6) for x in vec]
@@ -422,20 +632,52 @@ def _gerar_embedding_local(texto: str, dim: int = 256) -> list[float]:
 
 
 def _gerar_embedding(texto: str) -> list[float] | None:
-    """Gera embedding via API Gemini text-embedding-004, com fallback local."""
+    """Gera embedding via API Gemini (text-embedding-004 / gemini-embedding-001), com fallback local."""
     if not texto.strip():
         return None
-    if GEMINI_API_KEY:
+    api_key = _get_gemini_api_key()
+    if api_key:
         try:
             client = _gemini_client()
-            resp = client.models.embed_content(
-                model="text-embedding-004",
-                contents=texto[:2000],
-            )
-            return resp.embeddings[0].values
+            for model_name in ("text-embedding-004", "gemini-embedding-001"):
+                try:
+                    resp = client.models.embed_content(
+                        model=model_name,
+                        contents=texto[:2000],
+                    )
+                    if resp and resp.embeddings:
+                        return list(resp.embeddings[0].values)
+                except Exception:
+                    continue
         except Exception as e:
             print(f"[RAG] Erro ao gerar embedding Gemini (usando fallback local): {e}")
     return _gerar_embedding_local(texto)
+
+
+def _texto_para_embedding(nota: dict) -> str:
+    """Monta texto completo da nota para geração de embedding semântico."""
+    return (
+        f"{nota.get('descricao_produtos', '')} | "
+        f"Fornecedor: {nota.get('fornecedor', '')} | "
+        f"Categoria: {nota.get('categoria', '')}"
+    )
+
+
+def _similaridade_nota(nota: dict, emb_pergunta: list[float], emb_local_pergunta: list[float]) -> float:
+    """
+    Calcula similaridade de cosseno usando o embedding armazenado quando compatível
+    com a dimensão da pergunta; caso contrário usa vetores locais no mesmo espaço.
+    """
+    raw_emb = nota.get("_embedding")
+    if raw_emb:
+        try:
+            parsed = json.loads(raw_emb)
+            if isinstance(parsed, list) and len(parsed) == len(emb_pergunta):
+                return _cosine_similarity(emb_pergunta, parsed)
+        except Exception:
+            pass
+    emb_local_nota = _gerar_embedding_local(_texto_para_embedding(nota), dim=len(emb_local_pergunta))
+    return _cosine_similarity(emb_local_pergunta, emb_local_nota)
 
 
 def atualizar_embeddings_pendentes(db, limite: int = 50) -> int:
@@ -445,32 +687,40 @@ def atualizar_embeddings_pendentes(db, limite: int = 50) -> int:
     """
     from sqlalchemy import text as sql_text
 
-    # Checar se coluna embedding existe; criar se não existir
-    try:
-        db.execute(sql_text("SELECT embedding FROM contas_a_pagar LIMIT 1"))
-    except Exception:
-        try:
-            db.execute(sql_text("ALTER TABLE contas_a_pagar ADD COLUMN embedding TEXT"))
-            db.commit()
-        except Exception as e:
-            print(f"[RAG] Erro ao criar coluna embedding: {e}")
-            return 0
+    if not _garantir_coluna_embedding(db):
+        return 0
 
-    rows = db.execute(sql_text(
-        "SELECT id, descricao_produtos FROM contas_a_pagar "
-        "WHERE (embedding IS NULL OR embedding = '') AND ativo = TRUE "
-        f"LIMIT {limite}"
-    )).fetchall()
+    rows = db.execute(sql_text(f"""
+        SELECT
+            cp.id,
+            cp.descricao_produtos,
+            f.razao_social AS fornecedor,
+            td.categoria
+        FROM contas_a_pagar cp
+        JOIN fornecedores f ON f.id = cp.fornecedor_id
+        LEFT JOIN classificacoes_conta_pagar ccp ON ccp.conta_pagar_id = cp.id
+        LEFT JOIN tipos_despesa td ON td.id = ccp.tipo_despesa_id
+        WHERE (cp.embedding IS NULL OR cp.embedding = '') AND cp.ativo = TRUE
+        LIMIT {limite}
+    """)).fetchall()
 
     atualizadas = 0
-    for row_id, desc in rows:
-        if not desc:
+    processados = set()
+    for row_id, desc, fornecedor, categoria in rows:
+        if row_id in processados or not desc:
             continue
-        emb = _gerar_embedding(desc)
+        processados.add(row_id)
+        texto = _texto_para_embedding({
+            "descricao_produtos": desc,
+            "fornecedor": fornecedor or "",
+            "categoria": categoria or "",
+        })
+        emb = _gerar_embedding(texto)
         if emb:
-            db.execute(sql_text(
-                "UPDATE contas_a_pagar SET embedding = :emb WHERE id = :id"
-            ), {"emb": json.dumps(emb), "id": row_id})
+            db.execute(
+                sql_text("UPDATE contas_a_pagar SET embedding = :emb WHERE id = :id"),
+                {"emb": json.dumps(emb), "id": row_id},
+            )
             atualizadas += 1
 
     db.commit()
@@ -479,113 +729,60 @@ def atualizar_embeddings_pendentes(db, limite: int = 50) -> int:
 
 def busca_embeddings(pergunta: str, db, top_k: int = 10) -> dict:
     """
-    RAG Semântico: gera embedding da pergunta, calcula similaridade de cosseno.
-    Para intenções quantitativas (menor/maior/total), usa SQL ordenado.
+    RAG Semântico: gera embedding da pergunta e calcula similaridade de cosseno,
+    mantendo os mesmos filtros de intenção, período e tokens da busca simples para
+    assegurar consistência entre os dois modos.
     """
-    from sqlalchemy import text as sql_text
+    rec = _recuperar_notas_estruturado(pergunta, db, incluir_embedding=True)
+    intencao = rec["intencao"]
+    candidatas = rec["candidatas"]
+    filtradas = rec["filtradas"]
 
-    intencao = _detectar_intencao(pergunta)
+    emb_local_pergunta = _gerar_embedding_local(pergunta)
+    emb_pergunta = _gerar_embedding(pergunta) or emb_local_pergunta
 
-    # Se for intenção quantitativa, SQL direto é mais correto do que vetor
-    if intencao['tipo'] in ('menor', 'maior', 'total'):
-        stopwords_q = {"de","da","do","das","dos","quero","valor","das","menores","maiores","menor","maior",
-                       "notas","nota","fiscais","fiscal","mais","qual","quais","me","mostre","liste","é","o","a","os","as",
-                       "barata","barato","cara","caro","total","soma","gasto","gastei","registrado","registrada"}
-        tokens = [t.lower() for t in re.findall(r'\b\w{3,}\b', pergunta)
-                  if t.lower() not in stopwords_q]
-        busca_intencao = intencao if intencao['tipo'] != 'total' else {'tipo': 'maior', 'quantidade': 50}
-        notas = _busca_sql_ordenada(db, busca_intencao, filtro_tokens=tokens or None)
-        if intencao['tipo'] == 'total':
-            notas_exib = notas[:10]
-        else:
-            notas_exib = notas
-        contexto = _formatar_contexto_notas(notas)
-        resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Semântico (embeddings + similaridade de cosseno)", notas=notas)
-        return {
-            "modo": "embeddings",
-            "total_com_embedding": len(notas),
-            "total_retornado": len(notas_exib),
-            "notas": notas_exib,
-            "resposta": resposta,
-        }
+    total_com_embedding = sum(1 for n in candidatas if n.get("_embedding"))
 
-    # Garantir que coluna existe
-    try:
-        db.execute(sql_text("SELECT embedding FROM contas_a_pagar LIMIT 1"))
-    except Exception:
-        try:
-            db.execute(sql_text("ALTER TABLE contas_a_pagar ADD COLUMN embedding TEXT"))
-            db.commit()
-        except Exception:
-            pass
+    # Quando há intenção estruturada/quantitativa OU correspondência exata nos tokens,
+    # utilizamos o mesmo conjunto recuperado (ordenado por relevância semântica no modo livre)
+    # para garantir consistência de contagens e somatórios com a busca simples.
+    if intencao["tipo"] in ("menor", "maior", "total", "contagem") or filtradas:
+        notas_alvo = filtradas
+        com_score = [
+            (_similaridade_nota(n, emb_pergunta, emb_local_pergunta), n)
+            for n in notas_alvo
+        ]
+        if intencao["tipo"] is None and not (rec["ano"] or rec["mes"]):
+            com_score.sort(key=lambda x: x[0], reverse=True)
 
-    # Embedding da pergunta
-    emb_pergunta = _gerar_embedding(pergunta)
-    if not emb_pergunta:
-        # Fallback para busca simples se embedding falhar
-        resultado = busca_simples(pergunta, db)
-        resultado["modo"] = "embeddings_fallback_simples"
-        resultado["aviso"] = "Embedding indisponível — usando busca por palavras-chave como fallback."
-        return resultado
+        notas_publicas = [_limpar_nota_publica(n, incluir_similaridade=sim) for sim, n in com_score]
+        notas_exib = notas_publicas if intencao["tipo"] in ("menor", "maior") else notas_publicas[:top_k]
+    else:
+        # Fallback puramente semântico quando nenhum termo literal da pergunta casou no banco
+        scored = []
+        for n in candidatas:
+            sim = _similaridade_nota(n, emb_pergunta, emb_local_pergunta)
+            if sim >= 0.20:
+                scored.append((sim, n))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top = scored[:top_k]
+        notas_publicas = [_limpar_nota_publica(n, incluir_similaridade=sim) for sim, n in top]
+        notas_exib = notas_publicas
 
-    # Buscar todas as notas que têm embedding
-    rows = db.execute(sql_text("""
-        SELECT
-            cp.id,
-            cp.numero_nf,
-            f.razao_social AS fornecedor,
-            cp.data_emissao,
-            cp.valor_total,
-            cp.descricao_produtos,
-            td.categoria,
-            cp.embedding
-        FROM contas_a_pagar cp
-        JOIN fornecedores f ON f.id = cp.fornecedor_id
-        LEFT JOIN classificacoes_conta_pagar ccp ON ccp.conta_pagar_id = cp.id
-        LEFT JOIN tipos_despesa td ON td.id = ccp.tipo_despesa_id
-        WHERE cp.ativo = TRUE AND cp.embedding IS NOT NULL AND cp.embedding != ''
-    """)).fetchall()
-
-    if not rows:
-        # Sem embeddings ainda — avisar e usar fallback
-        resultado = busca_simples(pergunta, db)
-        resultado["modo"] = "embeddings_sem_dados"
-        resultado["aviso"] = "Nenhum embedding gerado ainda. Acesse /api/rag/gerar-embeddings primeiro."
-        return resultado
-
-    # Calcular similaridade de cosseno
-    scored = []
-    for row in rows:
-        try:
-            emb_nota = json.loads(row[7])
-            sim = _cosine_similarity(emb_pergunta, emb_nota)
-            scored.append((sim, row))
-        except Exception:
-            continue
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top = scored[:top_k]
-
-    notas = [
-        {
-            "numero_nf": r[1][1],
-            "fornecedor": r[1][2],
-            "data_emissao": str(r[1][3]),
-            "valor_total": float(r[1][4]) if r[1][4] else 0.0,
-            "descricao_produtos": r[1][5] or "",
-            "categoria": r[1][6] or "",
-            "similaridade": round(r[0], 4),
-        }
-        for r in top
-    ]
-
-    contexto = _formatar_contexto_notas(notas)
-    resposta = _gerar_resposta_llm(contexto, pergunta, "RAG Semântico (embeddings + similaridade de cosseno)", notas=notas)
+    contexto = _formatar_contexto_notas(notas_publicas)
+    resposta = _gerar_resposta_llm(
+        contexto,
+        pergunta,
+        "RAG Semântico (embeddings + similaridade de cosseno)",
+        notas=notas_publicas,
+    )
 
     return {
         "modo": "embeddings",
-        "total_com_embedding": len(rows),
-        "total_retornado": len(notas),
-        "notas": notas,
+        "tokens_buscados": rec["tokens"],
+        "total_encontrado": len(notas_publicas),
+        "total_com_embedding": total_com_embedding or len(candidatas),
+        "total_retornado": len(notas_exib),
+        "notas": notas_exib,
         "resposta": resposta,
     }
