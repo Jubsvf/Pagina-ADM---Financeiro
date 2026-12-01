@@ -468,13 +468,13 @@ def api_listar_lancamentos():
                 fat_doc = c.faturado.cpf if c.faturado else ""
 
                 if termo:
-                    conteudo = f"{c.id} {c.numero_nf or ''} {cli_nome} {cli_doc} {fat_nome} {fat_doc} {c.descricao_servicos or ''}".lower()
+                    conteudo = f"{c.id} {c.numero_documento or ''} {cli_nome} {cli_doc} {fat_nome} {fat_doc} {c.descricao or ''}".lower()
                     if termo not in conteudo:
                         continue
 
                 itens.append({
                     "id": c.id,
-                    "numero_nf": c.numero_nf or "S/N",
+                    "numero_nf": c.numero_documento or "S/N",
                     "tipo": "RECEITA",
                     "origem": "receber",
                     "pessoa": cli_nome,
