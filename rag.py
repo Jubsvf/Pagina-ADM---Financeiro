@@ -253,7 +253,8 @@ def _consultar_notas_base(
             cp.data_emissao,
             cp.valor_total,
             cp.descricao_produtos,
-            td.categoria
+            td.categoria,
+            td.descricao AS subcategoria
             {col_emb}
         FROM contas_a_pagar cp
         JOIN fornecedores f ON f.id = cp.fornecedor_id
@@ -267,7 +268,7 @@ def _consultar_notas_base(
     notas_por_id: dict[int, dict] = {}
     ordem_ids: list[int] = []
 
-    for row_id, numero_nf, fornecedor, data_emissao, valor_total, desc, categoria, embedding in rows:
+    for row_id, numero_nf, fornecedor, data_emissao, valor_total, desc, categoria, subcategoria, embedding in rows:
         if row_id not in notas_por_id:
             ordem_ids.append(row_id)
             notas_por_id[row_id] = {
@@ -278,12 +279,18 @@ def _consultar_notas_base(
                 "valor_total": float(valor_total) if valor_total else 0.0,
                 "descricao_produtos": desc or "",
                 "categoria": categoria or "",
+                "subcategoria": subcategoria or "",
                 "_categorias": [categoria] if categoria else [],
+                "_subcategorias": [subcategoria] if subcategoria else [],
                 "_embedding": embedding,
             }
-        elif categoria and categoria not in notas_por_id[row_id]["_categorias"]:
-            notas_por_id[row_id]["_categorias"].append(categoria)
-            notas_por_id[row_id]["categoria"] = ", ".join(notas_por_id[row_id]["_categorias"])
+        else:
+            if categoria and categoria not in notas_por_id[row_id]["_categorias"]:
+                notas_por_id[row_id]["_categorias"].append(categoria)
+                notas_por_id[row_id]["categoria"] = ", ".join(notas_por_id[row_id]["_categorias"])
+            if subcategoria and subcategoria not in notas_por_id[row_id]["_subcategorias"]:
+                notas_por_id[row_id]["_subcategorias"].append(subcategoria)
+                notas_por_id[row_id]["subcategoria"] = ", ".join(notas_por_id[row_id]["_subcategorias"])
 
     return [notas_por_id[rid] for rid in ordem_ids]
 
@@ -607,23 +614,74 @@ def busca_simples(pergunta: str, db) -> dict:
 
 # ─── RAG EMBEDDINGS ───────────────────────────────────────────────────────────
 
-def _gerar_embedding_local(texto: str, dim: int = 256) -> list[float]:
-    """Gera vetor semântico local (word + trigram hashing + singularização) normalizado."""
+_STOPWORDS_SEMANTICAS = _STOPWORDS | {
+    "tive", "tivemos", "houve", "algum", "alguma", "alguns", "algumas",
+    "vinda", "vindo", "vindas", "vindos", "envolvendo", "envolveu", "envolveram",
+    "neste", "nesta", "nesse", "nessa", "esse", "essa", "este", "esta", "contra",
+}
+
+_SINONIMOS_SEMANTICOS = {
+    "banco": ["bancaria", "bancarias", "bancario", "financeira", "financeiras", "tarifa"],
+    "bancos": ["bancaria", "bancarias", "bancario", "financeira", "financeiras", "tarifa"],
+    "instituicoes": ["bancarias", "financeiras"],
+    "tarifa": ["tarifas", "taxa", "taxas"],
+    "cobranca": ["despesa", "tarifa", "taxa"],
+    "praga": ["defensivos", "agricolas", "pulverizacao", "herbicida", "fungicida", "inseticida"],
+    "pragas": ["defensivos", "agricolas", "pulverizacao", "herbicida", "fungicida", "inseticida"],
+    "lavoura": ["agricolas", "plantacao", "defensivos", "soja", "milho"],
+    "plantacao": ["agricolas", "lavoura", "defensivos", "soja", "milho"],
+    "trator": ["maquinas", "implementos", "aquisicao", "investimentos"],
+    "tratores": ["maquinas", "implementos", "aquisicao", "investimentos"],
+    "colheitadeira": ["maquinas", "implementos", "colheita", "investimentos"],
+    "colheitadeiras": ["maquinas", "implementos", "colheita", "investimentos"],
+    "caminhonete": ["veiculos", "aquisicao", "investimentos"],
+    "caminhonetes": ["veiculos", "aquisicao", "investimentos"],
+    "investimento": ["investimentos", "aquisicao", "maquinas", "veiculos"],
+    "compra": ["aquisicao", "investimentos"],
+    "oficina": ["manutencao", "maquinas", "pecas", "mecanica"],
+    "conserto": ["manutencao", "mecanica", "pecas", "maquinas"],
+    "reparo": ["manutencao", "mecanica", "pecas", "maquinas"],
+    "funcionario": ["recursos", "humanos", "salarios", "encargos", "obra"],
+    "funcionarios": ["recursos", "humanos", "salarios", "encargos", "obra"],
+    "pessoal": ["recursos", "humanos", "salarios", "obra"],
+    "tributo": ["impostos", "taxas", "itr", "iptu", "ipva", "incra"],
+    "tributos": ["impostos", "taxas", "itr", "iptu", "ipva", "incra"],
+    "logistica": ["frete", "transporte"],
+    "carga": ["frete", "transporte"],
+    "cargas": ["frete", "transporte"],
+    "despesas": ["despesa"],
+    "produtos": ["produto", "insumos"],
+    "proteger": ["protecao", "defensivos"],
+}
+
+
+def _gerar_embedding_local(texto: str, dim: int = 512) -> list[float]:
+    """Gera vetor semântico local ponderado (tokens sem stopwords + radicais + sinônimos)."""
     vec = [0.0] * dim
     clean = re.sub(r"[^\w\s]", " ", _normalizar_texto(texto))
-    palavras = clean.split()
-    tokens: list[str] = []
-    for p in palavras:
-        tokens.extend(_variantes_token(p) if len(p) >= 3 else [p])
-        if len(p) >= 3:
-            for i in range(len(p) - 2):
-                tokens.append(p[i : i + 3])
+    palavras = [p for p in clean.split() if len(p) >= 2 and p not in _STOPWORDS_SEMANTICAS]
 
-    for tok in tokens:
+    # Fallback caso todas as palavras tenham sido filtradas
+    if not palavras:
+        palavras = [p for p in clean.split() if len(p) >= 2]
+
+    weighted_tokens: list[tuple[str, float]] = []
+    for p in palavras:
+        weighted_tokens.append((p, 3.0))
+        if len(p) >= 3:
+            for v in _variantes_token(p):
+                if v != p:
+                    weighted_tokens.append((v, 2.0))
+            if len(p) >= 6:
+                weighted_tokens.append((f"stem:{p[:5]}", 1.5))
+            for sin in _SINONIMOS_SEMANTICOS.get(p, ()):
+                weighted_tokens.append((sin, 2.5))
+
+    for tok, peso in weighted_tokens:
         h = int(hashlib.md5(tok.encode("utf-8")).hexdigest(), 16)
         idx = h % dim
         sign = 1.0 if (h // dim) % 2 == 0 else -1.0
-        vec[idx] += sign
+        vec[idx] += sign * peso
 
     norm = math.sqrt(sum(x * x for x in vec))
     if norm > 0:
@@ -656,10 +714,12 @@ def _gerar_embedding(texto: str) -> list[float] | None:
 
 def _texto_para_embedding(nota: dict) -> str:
     """Monta texto completo da nota para geração de embedding semântico."""
+    subcat = nota.get("subcategoria", "")
+    cat_full = f"{nota.get('categoria', '')} - {subcat}".strip(" -") if subcat else nota.get("categoria", "")
     return (
         f"{nota.get('descricao_produtos', '')} | "
         f"Fornecedor: {nota.get('fornecedor', '')} | "
-        f"Categoria: {nota.get('categoria', '')}"
+        f"Categoria: {cat_full}"
     )
 
 
@@ -743,31 +803,42 @@ def busca_embeddings(pergunta: str, db, top_k: int = 10) -> dict:
 
     total_com_embedding = sum(1 for n in candidatas if n.get("_embedding"))
 
-    # Quando há intenção estruturada/quantitativa OU correspondência exata nos tokens,
-    # utilizamos o mesmo conjunto recuperado (ordenado por relevância semântica no modo livre)
-    # para garantir consistência de contagens e somatórios com a busca simples.
-    if intencao["tipo"] in ("menor", "maior", "total", "contagem") or filtradas:
-        notas_alvo = filtradas
+    # Quando há intenção estruturada/quantitativa (total, contagem, menor, maior),
+    # mantemos o mesmo conjunto recuperado para garantir consistência com a busca simples.
+    if intencao["tipo"] in ("menor", "maior", "total", "contagem"):
         com_score = [
             (_similaridade_nota(n, emb_pergunta, emb_local_pergunta), n)
-            for n in notas_alvo
+            for n in filtradas
         ]
-        if intencao["tipo"] is None and not (rec["ano"] or rec["mes"]):
-            com_score.sort(key=lambda x: x[0], reverse=True)
-
         notas_publicas = [_limpar_nota_publica(n, incluir_similaridade=sim) for sim, n in com_score]
         notas_exib = notas_publicas if intencao["tipo"] in ("menor", "maior") else notas_publicas[:top_k]
     else:
-        # Fallback puramente semântico quando nenhum termo literal da pergunta casou no banco
-        scored = []
-        for n in candidatas:
-            sim = _similaridade_nota(n, emb_pergunta, emb_local_pergunta)
-            if sim >= 0.20:
-                scored.append((sim, n))
-        scored.sort(key=lambda x: x[0], reverse=True)
-        top = scored[:top_k]
-        notas_publicas = [_limpar_nota_publica(n, incluir_similaridade=sim) for sim, n in top]
-        notas_exib = notas_publicas
+        # Em consultas abertas sem intenção quantitativa, priorizamos relevância semântica real:
+        # só aproveitamos o filtro literal quando não vem de 'modo_ou' e atinge similaridade mínima.
+        SIM_MIN_ESTRITO = 0.20
+        SIM_MIN_SEMANTICA = 0.25
+
+        aprovadas_filtradas = []
+        if filtradas and not rec["modo_ou"]:
+            for n in filtradas:
+                sim = _similaridade_nota(n, emb_pergunta, emb_local_pergunta)
+                if sim >= SIM_MIN_ESTRITO:
+                    aprovadas_filtradas.append((sim, n))
+            aprovadas_filtradas.sort(key=lambda x: x[0], reverse=True)
+
+        if aprovadas_filtradas:
+            notas_publicas = [_limpar_nota_publica(n, incluir_similaridade=sim) for sim, n in aprovadas_filtradas]
+            notas_exib = notas_publicas[:top_k]
+        else:
+            scored = []
+            for n in candidatas:
+                sim = _similaridade_nota(n, emb_pergunta, emb_local_pergunta)
+                if sim >= SIM_MIN_SEMANTICA:
+                    scored.append((sim, n))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            top = scored[:top_k]
+            notas_publicas = [_limpar_nota_publica(n, incluir_similaridade=sim) for sim, n in top]
+            notas_exib = notas_publicas
 
     contexto = _formatar_contexto_notas(notas_publicas)
     resposta = _gerar_resposta_llm(
